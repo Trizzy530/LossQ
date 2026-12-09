@@ -228,11 +228,20 @@ def parse_reconciled_pdf(path):
     if not str(path).lower().endswith(".pdf"):
         return None
     from pypdf import PdfReader
+    from .single_policy_pdf import parse_single_policy_layout
+    from .document_intelligence.text_extractor import extract_text_from_pdf
+
     try:
         reader = PdfReader(path)
-        if len(reader.pages) != 1:
-            return None
-        text = reader.pages[0].extract_text(extraction_mode="layout") or ""
+        pages = [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
     except Exception:
         return None
-    return parse_reconciled_layout(text)
+    if len(pages) == 1:
+        split_tables = parse_reconciled_layout(pages[0])
+        if split_tables is not None:
+            return split_tables
+    if any(page.strip() for page in pages):
+        return parse_single_policy_layout("\n".join(pages))
+
+    text, metadata = extract_text_from_pdf(path)
+    return parse_single_policy_layout(text, ocr=True) if metadata["ocr_used"] else None
