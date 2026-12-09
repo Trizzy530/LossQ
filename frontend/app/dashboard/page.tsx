@@ -158,6 +158,26 @@ import {
 const API =
  process.env.NEXT_PUBLIC_API_URL || "https://lossq-production.up.railway.app";
 
+const exposureFieldAliases: Record<string, string> = {
+ experience_mod: "mod",
+ revenue: "sales",
+ property_tiv: "tiv",
+ liquor_sales: "alcohol_sales",
+};
+
+function extractedExposureValues(validation: AnyObject | undefined) {
+ return validation?.extracted_exposure_values ||
+  (validation?.pdf_exposure_values
+   ? { payroll: "", employee_count: "", experience_mod: "", current_premium: "", ...validation.pdf_exposure_values }
+   : {});
+}
+
+function isManagedExposureField(key: string, validation: AnyObject | undefined, updates?: AnyObject) {
+ const field = Object.keys(exposureFieldAliases).find((name) => exposureFieldAliases[name] === key) || key;
+ return [extractedExposureValues(validation), validation?.exposure_overrides, updates]
+  .some((values) => Object.prototype.hasOwnProperty.call(values || {}, field));
+}
+
 // LOSSQ_CLEAN_UPLOAD_ERROR_MESSAGE_V1
 function lossqCleanUploadErrorMessage(status?: any): string {
  if (status === 401 || status === 403) {
@@ -8036,30 +8056,26 @@ function lossqPhysicianCountDisplayValueV1(displayProfile: any, profile: any, po
   return rawLimits;
  };
 
-function exposureInputWithPdfReset(
- field: "payroll" | "employee_count" | "experience_mod" | "current_premium",
- label: string,
-) {
- const pdfValues = displayProfile?.validation?.pdf_exposure_values;
+function exposureInputWithReset(field: string, label: string, fallback?: any) {
+ const sourceValues = extractedExposureValues(displayProfile?.validation);
+ const alias = exposureFieldAliases[field];
  const overrides = displayProfile?.validation?.exposure_overrides;
  const updates = profile?.exposure_override_updates || {};
  const hasUpdate = Object.prototype.hasOwnProperty.call(updates, field);
  const hasOverride = hasUpdate ? updates[field] !== null : Object.prototype.hasOwnProperty.call(overrides || {}, field);
  const value = hasUpdate
-  ? updates[field] ?? pdfValues?.[field] ?? ""
+  ? updates[field] ?? sourceValues[field] ?? ""
   : hasOverride
    ? overrides[field]
-   : pdfValues
-    ? pdfValues[field] ?? ""
-    : displayProfile?.[field] || deriveExposureInputsFromPolicyRows(profile)?.[field] ||
-      (field === "experience_mod" ? editableProfileValue("mod") : "");
+   : sourceValues[field] ?? (displayProfile?.[field] || fallback ||
+      (alias && editableProfileValue(alias)) || deriveExposureInputsFromPolicyRows(profile)?.[field] || "");
 
  function edit(nextValue: string | null) {
-  const effective = nextValue ?? pdfValues?.[field] ?? "";
+  const effective = nextValue ?? sourceValues[field] ?? "";
   setProfile((previous: AnyObject) => ({
    ...previous,
    [field]: effective,
-   ...(field === "experience_mod" ? { mod: effective } : {}),
+   ...(alias ? { [alias]: effective } : {}),
    exposure_override_updates: { ...previous?.exposure_override_updates, [field]: nextValue },
   }));
  }
@@ -8067,9 +8083,9 @@ function exposureInputWithPdfReset(
  return (
   <div>
    <Input label={label} value={String(value)} onChange={edit} />
-   {pdfValues && hasOverride && (
+   {hasOverride && Object.prototype.hasOwnProperty.call(sourceValues, field) && (
     <button type="button" className="mt-2 text-sm text-blue-200 underline" onClick={() => edit(null)}>
-     {pdfValues[field] ? `Reset ${label} to PDF value` : `Clear ${label} override`}
+     {sourceValues[field] ? `Reset ${label} to uploaded value` : `Clear ${label} override`}
     </button>
    )}
   </div>
@@ -8133,7 +8149,9 @@ function autoFillExposureInputsFromUpload() {
 
  if (Object.keys(extracted).length === 0) {
   setMessage(
-   "No exposure values were found on this profile yet. Re-upload a loss run with labeled exposure fields, or enter the fields manually and click Save Exposure Inputs."
+   Object.values(extractedExposureValues(sourceProfile.validation)).some(Boolean)
+    ? "The uploaded exposure values are already available. Use a field's reset button to restore its uploaded value."
+    : "No exposure values were found on this profile yet. Re-upload a loss run with labeled exposure fields, or enter the fields manually and click Save Exposure Inputs."
   );
   return;
  }
@@ -8156,11 +8174,7 @@ function autoFillExposureInputsFromUpload() {
   };
 
   Object.entries(extracted).forEach(([key, value]) => {
-   if (
-    (next.validation?.pdf_exposure_values && ["payroll", "employee_count", "experience_mod", "mod", "current_premium"].includes(key)) ||
-    Object.prototype.hasOwnProperty.call(next.exposure_override_updates || {}, key) ||
-    Object.prototype.hasOwnProperty.call(next.validation?.exposure_overrides || {}, key)
-   ) return;
+   if (isManagedExposureField(key, next.validation, next.exposure_override_updates)) return;
    const clean = String(value || "").trim();
    if (!clean) return;
 
@@ -8177,7 +8191,7 @@ function autoFillExposureInputsFromUpload() {
   setMessage(`Exposure Inputs auto-filled ${filledCount} field(s). Review and click Save Exposure Inputs.`);
  } else {
   setMessage(
-   "Exposure values were found, but existing manual values were preserved. Clear a field first if you want Auto-Fill to replace it."
+   "No additional fields were filled. Use a field's reset button to restore its uploaded value."
   );
  }
 }
@@ -8195,7 +8209,8 @@ async function saveExposureInputs() {
 
   const autoExposureOnlyForBlankFields = Object.fromEntries(
    Object.entries(extractedExposure || {}).filter(([key, value]) => {
-    return String(value || "").trim() && !String(profile?.[key] || "").trim();
+    return !isManagedExposureField(key, profile?.validation, profile?.exposure_override_updates) &&
+     String(value || "").trim() && !String(profile?.[key] || "").trim();
    })
   );
 
@@ -8642,11 +8657,8 @@ if (isUploading) return;
 
   const extractedExposureInputs = extractExposureInputsFromUploadText(uploadRawText);
   const uploadValidation = primaryProfile?.validation || primaryData?.validation || {};
-  for (const field of ["payroll", "employee_count", "experience_mod", "mod", "current_premium"]) {
-   if (
-    uploadValidation.pdf_exposure_values ||
-    Object.prototype.hasOwnProperty.call(uploadValidation.exposure_overrides || {}, field === "mod" ? "experience_mod" : field)
-   ) {
+  for (const field of Object.keys(extractedExposureInputs)) {
+   if (isManagedExposureField(field, uploadValidation)) {
     delete extractedExposureInputs[field];
    }
   }
@@ -12242,54 +12254,54 @@ const modelChartNarrative =
        </div>
 
        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {exposureInputWithPdfReset("current_premium", "Current Premium")}
-        <Input label="Expiring Premium" value={displayProfile?.expiring_premium || profile?.expiring_premium || deriveExposureInputsFromPolicyRows(profile)?.expiring_premium || ""} onChange={(v) => setProfile({...profile, expiring_premium: v })} />
-        <Input label="Target Renewal Premium" value={displayProfile?.target_renewal_premium || profile?.target_renewal_premium || deriveExposureInputsFromPolicyRows(profile)?.target_renewal_premium || ""} onChange={(v) => setProfile({...profile, target_renewal_premium: v })} />
+        {exposureInputWithReset("current_premium", "Current Premium")}
+        {exposureInputWithReset("expiring_premium", "Expiring Premium")}
+        {exposureInputWithReset("target_renewal_premium", "Target Renewal Premium")}
 
         <Input label="Primary Line of Business" value={displayProfile?.line_of_business || profile?.line_of_business || deriveExposureInputsFromPolicyRows(profile)?.line_of_business || ""} onChange={(v) => setProfile({...profile, line_of_business: v })} />
         <Input label="State / Province" value={displayProfile?.state || profile?.state || deriveExposureInputsFromPolicyRows(profile)?.state || ""} onChange={(v) => setProfile({...profile, state: v })} />
         <Input label="Class Code(s)" value={profile?.class_code || editableProfileValue("class_codes")} onChange={(v) => setProfile({...profile, class_code: v, class_codes: v })} />
 
         <Input label="Policy Limits" value={lossqPolicyLimitsDisplayValueV1(safePolicyLimitsValue(), displayProfile, profile, policySchedule)} onChange={(v) => setProfile({ ...profile, limits: v, coverage_limit: v, policy_limits: v, policyLimits: v })} />
-        <Input label="Deductible" value={displayProfile?.deductible || profile?.deductible || deriveExposureInputsFromPolicyRows(profile)?.deductible || ""} onChange={(v) => setProfile({...profile, deductible: v })} />
-        <Input label="Retention / SIR" value={displayProfile?.retention || profile?.retention || deriveExposureInputsFromPolicyRows(profile)?.retention || ""} onChange={(v) => setProfile({...profile, retention: v })} />
+        {exposureInputWithReset("deductible", "Deductible")}
+        {exposureInputWithReset("retention", "Retention / SIR")}
 
-        {exposureInputWithPdfReset("payroll", "Payroll")}
-        <Input label="Revenue / Sales" value={profile?.revenue || editableProfileValue("sales")} onChange={(v) => setProfile({...profile, revenue: v, sales: v })} />
-        <Input label="Receipts" value={displayProfile?.receipts || profile?.receipts || deriveExposureInputsFromPolicyRows(profile)?.receipts || ""} onChange={(v) => setProfile({...profile, receipts: v })} />
+        {exposureInputWithReset("payroll", "Payroll")}
+        {exposureInputWithReset("revenue", "Revenue / Sales")}
+        {exposureInputWithReset("receipts", "Receipts")}
 
-        {exposureInputWithPdfReset("employee_count", "Employee Count")}
+        {exposureInputWithReset("employee_count", "Employee Count")}
 
 
         {/* LOSSQ_FRONTEND_PHYSICIAN_EXPOSURE_INPUT_BOX_V1 */}
 
 
-        <Input label="Physician Count" value={lossqPhysicianCountDisplayValueV1(displayProfile, profile, policySchedule)} onChange={(v) => setProfile({ ...profile, physician_count: v, physicianCount: v, physicians: v, physician_value: v, physicianValue: v })} />
+        {exposureInputWithReset("physician_count", "Physician Count", lossqPhysicianCountDisplayValueV1(displayProfile, profile, policySchedule))}
         {/* LOSSQ_AUTO_EXPOSURE_VEHICLE_DETAIL_FIELDS_V1 */}
-        <Input label="Vehicle Count" value={displayProfile?.vehicle_count || profile?.vehicle_count || deriveExposureInputsFromPolicyRows(profile)?.vehicle_count || ""} onChange={(v) => setProfile({...profile, vehicle_count: v })} />
+        {exposureInputWithReset("vehicle_count", "Vehicle Count")}
         <Input label="Vehicle Make" value={displayProfile?.vehicle_make || profile?.vehicle_make || deriveExposureInputsFromPolicyRows(profile)?.vehicle_make || ""} onChange={(v) => setProfile({...profile, vehicle_make: v })} />
         <Input label="Vehicle Model" value={displayProfile?.vehicle_model || profile?.vehicle_model || deriveExposureInputsFromPolicyRows(profile)?.vehicle_model || ""} onChange={(v) => setProfile({...profile, vehicle_model: v })} />
         <Input label="VIN" value={displayProfile?.vehicle_vin || profile?.vehicle_vin || deriveExposureInputsFromPolicyRows(profile)?.vehicle_vin || ""} onChange={(v) => setProfile({...profile, vehicle_vin: v })} />
         <Input label="Vehicle Value" value={displayProfile?.vehicle_value || profile?.vehicle_value || deriveExposureInputsFromPolicyRows(profile)?.vehicle_value || ""} onChange={(v) => setProfile({...profile, vehicle_value: v })} />
 
-        <Input label="Driver Count" value={displayProfile?.driver_count || profile?.driver_count || deriveExposureInputsFromPolicyRows(profile)?.driver_count || ""} onChange={(v) => setProfile({...profile, driver_count: v })} />
+        {exposureInputWithReset("driver_count", "Driver Count")}
 
-        <Input label="Property TIV" value={profile?.property_tiv || editableProfileValue("tiv")} onChange={(v) => setProfile({...profile, property_tiv: v, tiv: v })} />
-        <Input label="Building Value" value={displayProfile?.building_value || profile?.building_value || deriveExposureInputsFromPolicyRows(profile)?.building_value || ""} onChange={(v) => setProfile({...profile, building_value: v })} />
-        <Input label="Contents Value" value={displayProfile?.contents_value || profile?.contents_value || deriveExposureInputsFromPolicyRows(profile)?.contents_value || ""} onChange={(v) => setProfile({...profile, contents_value: v })} />
+        {exposureInputWithReset("property_tiv", "Property TIV")}
+        {exposureInputWithReset("building_value", "Building Value")}
+        {exposureInputWithReset("contents_value", "Contents Value")}
 
-        <Input label="Square Footage" value={displayProfile?.square_footage || profile?.square_footage || deriveExposureInputsFromPolicyRows(profile)?.square_footage || ""} onChange={(v) => setProfile({...profile, square_footage: v })} />
-        <Input label="Location Count" value={editableProfileValue("location_count")} onChange={(v) => setProfile({...profile, location_count: v })} />
-        <Input label="Liquor Sales" value={editableProfileValue("liquor_sales")} onChange={(v) => setProfile({...profile, liquor_sales: v })} />
-        <Input label="Unit Count" value={displayProfile?.unit_count || profile?.unit_count || deriveExposureInputsFromPolicyRows(profile)?.unit_count || ""} onChange={(v) => setProfile({...profile, unit_count: v })} />
+        {exposureInputWithReset("square_footage", "Square Footage")}
+        {exposureInputWithReset("location_count", "Location Count", editableProfileValue("location_count"))}
+        {exposureInputWithReset("liquor_sales", "Liquor Sales", editableProfileValue("liquor_sales"))}
+        {exposureInputWithReset("unit_count", "Unit Count")}
 
-        <Input label="Cargo Limit" value={displayProfile?.cargo_limit || profile?.cargo_limit || deriveExposureInputsFromPolicyRows(profile)?.cargo_limit || ""} onChange={(v) => setProfile({...profile, cargo_limit: v })} />
-        <Input label="Umbrella / Excess Limit" value={displayProfile?.umbrella_limit || profile?.umbrella_limit || deriveExposureInputsFromPolicyRows(profile)?.umbrella_limit || ""} onChange={(v) => setProfile({...profile, umbrella_limit: v })} />
-        {exposureInputWithPdfReset("experience_mod", "Experience Mod")}
+        {exposureInputWithReset("cargo_limit", "Cargo Limit")}
+        {exposureInputWithReset("umbrella_limit", "Umbrella / Excess Limit")}
+        {exposureInputWithReset("experience_mod", "Experience Mod")}
 
-        <Input label="Exposure Change %" value={displayProfile?.exposure_change_percent || profile?.exposure_change_percent || deriveExposureInputsFromPolicyRows(profile)?.exposure_change_percent || ""} onChange={(v) => setProfile({...profile, exposure_change_percent: v })} />
-        <Input label="Cyber Revenue" value={displayProfile?.cyber_revenue || profile?.cyber_revenue || deriveExposureInputsFromPolicyRows(profile)?.cyber_revenue || ""} onChange={(v) => setProfile({...profile, cyber_revenue: v })} />
-        <Input label="Professional Revenue" value={displayProfile?.professional_revenue || profile?.professional_revenue || deriveExposureInputsFromPolicyRows(profile)?.professional_revenue || ""} onChange={(v) => setProfile({...profile, professional_revenue: v })} />
+        {exposureInputWithReset("exposure_change_percent", "Exposure Change %")}
+        {exposureInputWithReset("cyber_revenue", "Cyber Revenue")}
+        {exposureInputWithReset("professional_revenue", "Professional Revenue")}
        </div>
 
        <div className="mt-6">

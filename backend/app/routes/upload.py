@@ -6,7 +6,6 @@ import shutil
 import os
 import json
 from datetime import datetime
-from decimal import Decimal
 from typing import List, Any
 
 # LOSSQ_MARKET_INTELLIGENCE_IMPORT_V1
@@ -38,7 +37,13 @@ import traceback
 from app.role_utils import require_permission
 from app.services.row_policy_preservation import preserve_row_policy_fields
 from app.services.document_intelligence.text_extractor import extract_text_from_pdf
-from app.services.exposure_overrides import exposure_validation, merge_exposure_values
+from app.services.exposure_overrides import (
+  EXPOSURE_LABELS,
+  exposure_validation,
+  merge_exposure_values,
+  normalize_exposure_value,
+  normalize_extracted_exposures,
+)
 
 try:
   from app.services.excel_parser_service import parse_claims_from_excel
@@ -1664,7 +1669,9 @@ def extract_exposure_inputs_from_parsed_rows(rows):
     if not field:
       return
 
-    if field in money_fields:
+    if field in ("physician_count", "liquor_sales", "experience_mod"):
+      value = normalize_exposure_value(field, value)
+    elif field in money_fields:
       value = money_value(value)
     elif field in count_fields:
       value = count_value(value)
@@ -1682,7 +1689,8 @@ def extract_exposure_inputs_from_parsed_rows(rows):
       continue
 
     for key, value in row.items():
-      mapped = field_map.get(norm_key(key))
+      key = norm_key(key)
+      mapped = field_map.get(key) or EXPOSURE_LABELS.get(key)
       if mapped:
         set_field(mapped, value)
 
@@ -1704,13 +1712,10 @@ def extract_exposure_inputs_from_parsed_rows(rows):
     )
 
     if label and value:
-      mapped = field_map.get(norm_key(label))
+      key = norm_key(label)
+      mapped = field_map.get(key) or EXPOSURE_LABELS.get(key)
       if mapped:
         set_field(mapped, value)
-
-    # One fully populated row is enough because exposure columns repeat on every CSV claim row.
-    if len(profile.keys()) >= 5:
-      break
 
   basis_parts = []
   if profile.get("payroll"):
@@ -1904,43 +1909,21 @@ def extract_exposure_inputs_from_raw_text(raw_text: str, *, pdf_autofill=False):
   if pdf_autofill:
     # Require complete, explicitly labeled values. Conflicting or unparseable
     # occurrences make that field ambiguous across the uploaded PDFs.
-    labels = {
-      "payroll": "payroll",
-      "annualpayroll": "payroll",
-      "totalpayroll": "payroll",
-      "employees": "employee_count",
-      "employeecount": "employee_count",
-      "numberofemployees": "employee_count",
-      "experiencemod": "experience_mod",
-      "experiencemodifier": "experience_mod",
-      "experiencemodification": "experience_mod",
-      "emod": "experience_mod",
-      "currentpremium": "current_premium",
-      "currenttotalpremium": "current_premium",
-    }
-    integer = r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)"
     candidates = {}
     ambiguous = set()
     for line in text_value.splitlines():
       label, separator, value = line.partition(":")
-      field = labels.get(norm_key(label))
+      field = EXPOSURE_LABELS.get(norm_key(label))
       if not separator or not field:
         continue
-      pattern = {
-        "employee_count": integer,
-        "experience_mod": r"[0-9]+(?:\.[0-9]+)?",
-      }.get(field, rf"(?:USD\s*)?\$?\s*{integer}(?:\.[0-9]{{1,2}})?")
-      value = value.strip()
-      if not re.fullmatch(pattern, value, re.I):
+      value = normalize_exposure_value(field, value)
+      if not value:
         ambiguous.add(field)
         continue
-      number = Decimal(re.sub(r"[^0-9.]", "", value))
-      values = candidates.setdefault(field, {})
-      values.setdefault(number, value)
+      candidates.setdefault(field, set()).add(value)
     return {
-      field: next(iter(values.values()))
-      for field, values in candidates.items()
-      if len(values) == 1 and field not in ambiguous
+      field: next(iter(candidates[field])) if field not in ambiguous and len(candidates[field]) == 1 else ""
+      for field in candidates.keys() | ambiguous
     }
 
   def set_field(field, value):
@@ -3097,7 +3080,8 @@ def lossq_extract_exposure_inputs_directly_from_file(file_path: str):
       try:
         from openpyxl import load_workbook
 
-        workbook = load_workbook(file_path, data_only=True)
+        with open(file_path, "rb") as workbook_file:
+          workbook = load_workbook(workbook_file, data_only=True)
         rows = []
 
         for sheet in workbook.worksheets:
@@ -20140,7 +20124,7 @@ def lossq_us_readable_loss_run_overlay_v1(file_path, parsed_claims=None, parsed_
   return repaired_claims, repaired_profile
 
 
-def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, *, pdf_exposure_values=None):
+def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, *, exposure_autofill=False, explicit_exposures=None):
   # LOSSQ_UPSERT_POLICY_SCHEDULE_SANITIZE_CALL_V6
   profile_data = lossq_sanitize_profile_policies_before_upsert_v6(profile_data)
   # LOSSQ_MARKET_INTELLIGENCE_PROFILE_APPLY_CALL_V1
@@ -20228,10 +20212,13 @@ def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, 
 
   policies_json = serialize_json(profile_data.get("policies") or [], [])
   validation = exposure_validation(profile_data.get("validation")).copy()
+  extracted_values = normalize_extracted_exposures(profile_data) if exposure_autofill else None
+  if extracted_values is not None and explicit_exposures:
+    extracted_values.update(explicit_exposures)
   effective_exposure = merge_exposure_values(
     validation,
     exposure_validation(getattr(existing, "validation", None)),
-    pdf_values=pdf_exposure_values,
+    extracted_values=extracted_values,
   )
   profile_data.update(effective_exposure)
   validation_json = serialize_json(validation, {})
@@ -20239,12 +20226,14 @@ def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, 
   if existing:
     for field in fields_to_save:
       if field in effective_exposure:
-        setattr(existing, field, effective_exposure[field])
         continue
       value = clean_profile_value(profile_data.get(field))
 
       if value and hasattr(existing, field):
         setattr(existing, field, value)
+
+    for field, value in effective_exposure.items():
+      setattr(existing, field, value)
 
     if hasattr(existing, "policies"):
       existing.policies = policies_json
@@ -20362,6 +20351,9 @@ def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, 
     exposure_value = profile_data.get(exposure_field)
     if exposure_value not in ("", None, [], {}) and hasattr(new_profile, exposure_field):
       setattr(new_profile, exposure_field, exposure_value)
+
+  for field, value in effective_exposure.items():
+    setattr(new_profile, field, value)
 
   db.add(new_profile)
   db.flush()
@@ -28772,10 +28764,14 @@ async def save_uploaded_files(files, policy_number, db, current_user):
         policy_schedule=[single_pdf_policy],
       )
 
-  pdf_exposure_values = (
+  explicit_exposures = (
     extract_exposure_inputs_from_raw_text("\n".join(pdf_texts), pdf_autofill=True) if pdf_texts else None
   )
-  profile = upsert_account_profile(db, profile_data, current_user, pdf_exposure_values=pdf_exposure_values)
+  profile = upsert_account_profile(
+    db, profile_data, current_user,
+    exposure_autofill=str(file_path).lower().endswith((".pdf", ".csv", ".xls", ".xlsx")),
+    explicit_exposures=explicit_exposures,
+  )
 
   record_audit_event(
     db,

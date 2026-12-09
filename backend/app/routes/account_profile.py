@@ -493,6 +493,17 @@ def lossq_account_profile_to_dict_raw(profile):
         or lossq_extract_from_exposure_basis_v1("Alcohol Sales")
     )
 
+    exposure_metadata = exposure_validation(validation)
+    for field in ("location_count", "liquor_sales"):
+        if any(
+            field in (exposure_metadata.get(key) or {})
+            for key in ("extracted_exposure_values", "exposure_overrides")
+        ):
+            if field == "location_count":
+                location_count_value = clean_value(getattr(profile, field, ""))
+            else:
+                liquor_sales_value = clean_value(getattr(profile, field, ""))
+
     # LOSSQ_ACCOUNT_PROFILE_US_MARKET_RESPONSE_NORMALIZE_V1
     market_context = validation.get("market_context") if isinstance(validation, dict) else {}
     region_context = market_context.get("region_context") if isinstance(market_context, dict) else {}
@@ -1197,7 +1208,6 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
                 continue
 
             if field in effective_exposure:
-                setattr(profile, field, effective_exposure[field])
                 continue
 
             value = data.get(field)
@@ -1213,6 +1223,9 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
 
             if value not in (None, ""):
                 setattr(profile, field, value)
+
+        for field, value in effective_exposure.items():
+            setattr(profile, field, value)
 
         db.commit()
         db.refresh(profile)
