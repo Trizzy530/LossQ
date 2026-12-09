@@ -14,6 +14,7 @@ from app.models.account_profile import AccountProfile
 from app.models.upload_history import UploadHistory
 from app.models.claim import Claim
 from app.services.audit import record_audit_event
+from app.services.exposure_overrides import exposure_validation, merge_exposure_values
 
 router = APIRouter(prefix="/account-profile", tags=["Account Profile"])
 
@@ -21,6 +22,7 @@ router = APIRouter(prefix="/account-profile", tags=["Account Profile"])
 class AccountProfileUpdate(BaseModel):
     # Stable row identity. Frontend can send this when editing an existing profile.
     id: Optional[int] = None
+    exposure_override_updates: Optional[dict[str, str | None]] = None
 
     business_name: Optional[str] = ""
     carrier_name: Optional[str] = ""
@@ -490,6 +492,17 @@ def lossq_account_profile_to_dict_raw(profile):
         or lossq_extract_from_exposure_basis_v1("Liquor Sales")
         or lossq_extract_from_exposure_basis_v1("Alcohol Sales")
     )
+
+    exposure_metadata = exposure_validation(validation)
+    for field in ("location_count", "liquor_sales"):
+        if any(
+            field in (exposure_metadata.get(key) or {})
+            for key in ("extracted_exposure_values", "exposure_overrides")
+        ):
+            if field == "location_count":
+                location_count_value = clean_value(getattr(profile, field, ""))
+            else:
+                liquor_sales_value = clean_value(getattr(profile, field, ""))
 
     # LOSSQ_ACCOUNT_PROFILE_US_MARKET_RESPONSE_NORMALIZE_V1
     market_context = validation.get("market_context") if isinstance(validation, dict) else {}
@@ -1054,9 +1067,6 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
         if isinstance(exposure_inputs, dict):
             validation_data["exposure_inputs"] = exposure_inputs
 
-        if validation_data:
-            data["validation"] = validation_data
-
         profile_id = data.get("id")
 
         policy_number = clean_local(
@@ -1122,6 +1132,7 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
                 query
                 .filter(AccountProfile.id == profile_id)
                 .filter(AccountProfile.organization_id == organization_id)
+                .with_for_update()
                 .first()
             )
         else:
@@ -1129,6 +1140,7 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
                 query
                 .filter(AccountProfile.organization_id == organization_id)
                 .filter(AccountProfile.policy_number == policy_number)
+                .with_for_update()
                 .first()
             )
 
@@ -1142,6 +1154,13 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
         data["policy_number"] = data.get("policy_number") or policy_number
         data["main_policy"] = data.get("main_policy") or policy_number
         data["main_policy_number"] = data.get("main_policy_number") or policy_number
+
+        effective_exposure = merge_exposure_values(
+            validation_data,
+            exposure_validation(profile.validation),
+            overrides=data.get("exposure_override_updates"),
+        )
+        data["validation"] = validation_data
 
         save_fields = [
             "business_name",
@@ -1171,6 +1190,8 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
             "sales",
             "receipts",
             "employee_count",
+            "experience_mod",
+            "mod",
             "physician_count",
             "vehicle_count",
             "driver_count",
@@ -1190,6 +1211,9 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
             if not hasattr(profile, field):
                 continue
 
+            if field in effective_exposure:
+                continue
+
             value = data.get(field)
 
             if field == "policies":
@@ -1203,6 +1227,9 @@ def save_account_profile_root(payload: AccountProfileUpdate, current_user: dict 
 
             if value not in (None, ""):
                 setattr(profile, field, value)
+
+        for field, value in effective_exposure.items():
+            setattr(profile, field, value)
 
         db.commit()
         db.refresh(profile)
@@ -1704,7 +1731,11 @@ def get_account_profile_by_policy(policy_number: str, current_user: dict = Depen
         if organization_id is not None:
             query = query.filter(AccountProfile.organization_id == organization_id)
 
-        profiles = query.all()
+        profiles = query.order_by(AccountProfile.id.desc()).all()
+
+        for profile in profiles:
+            if key and key.upper() == clean_value(profile.policy_number).upper():
+                return lossq_account_profile_to_dict(profile)
 
         for profile in profiles:
             profile_keys = [

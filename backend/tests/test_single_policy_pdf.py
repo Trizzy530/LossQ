@@ -18,7 +18,7 @@ from app.auth_utils import get_current_user
 from app.database import Base
 from app.models.claim import Claim
 from app.models.organization import Organization
-from app.routes import upload
+from app.routes import account_profile, upload
 from app.services.document_intelligence.claim_table_parser import extract_claim_number
 from app.services.reconciled_pdf import StructuredPDFError, parse_reconciled_pdf
 from app.services.single_policy_pdf import parse_single_policy_layout
@@ -118,6 +118,7 @@ class PDFPolicyAssignmentUploadTests(unittest.TestCase):
         self.addCleanup(upload_dir.stop)
         app = FastAPI()
         app.include_router(upload.router)
+        app.include_router(account_profile.router)
 
         def test_db():
             with self.session() as db:
@@ -139,6 +140,32 @@ class PDFPolicyAssignmentUploadTests(unittest.TestCase):
         with self.session() as db:
             saved = {row.claim_number: row.policy_number for row in db.query(Claim).all()}
         self.assertEqual(saved, {"ZY-76543": "POLICY-5550", "ZY-76544": "POLICY-7770"})
+
+    def test_verified_upload_refreshes_exposures_without_replacing_manual_values(self):
+        def upload_with_exposures(vehicle_count):
+            exposures = f"Vehicle Count: {vehicle_count}\nDriver Count: 9\nCurrent Premium: $12,500\n"
+            response = self.client.post("/upload/loss-run", files={
+                "file": ("exposures.pdf", make_pdf(PROFILE + exposures + TABLE), "application/pdf"),
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["validation"]["structured_reconciled"])
+            return response.json()["profile"]
+
+        profile = upload_with_exposures(8)
+        self.assertEqual((profile["vehicle_count"], profile["driver_count"], profile["current_premium"]), ("8", "9", "12500"))
+        self.assertEqual(profile["payroll"], "")
+        with patch.object(account_profile, "SessionLocal", self.session):
+            response = self.client.put("/account-profile/", json={
+                **profile, "exposure_override_updates": {"vehicle_count": "10"},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            updated = upload_with_exposures(11)
+            self.assertEqual(updated["id"], profile["id"])
+            self.assertEqual(updated["vehicle_count"], "10")
+            self.assertEqual(updated["validation"]["extracted_exposure_values"]["vehicle_count"], "11")
+            reload = self.client.get("/account-profile/policy/POLICY-5550")
+            self.assertEqual(reload.status_code, 200, reload.text)
+            self.assertEqual(reload.json()["vehicle_count"], "10")
 
     def test_ambiguous_policy_change_does_not_save_claims(self):
         text = TWO_POLICY_ROWS.replace(
