@@ -8400,8 +8400,11 @@ if (isUploading) return;
    ? primaryData.profile || primaryData.account_profile
    : null;
   const savedUploadPolicy = chooseSafePolicyNumber(primarySavedProfile?.policy_number);
+  const verifiedUpload = primaryData?.validation?.structured_reconciled === true;
+  // A verified account is authoritative. Do not merge other selected accounts into it.
+  const displayUploadResults = verifiedUpload ? [primaryData] : uploadResults;
 
-  const allUploadProfiles = uploadResults
+  const allUploadProfiles = displayUploadResults
   .map((item) => item?.profile || item?.account_profile || item?.accountProfile || {})
   .filter((item) => item && typeof item === "object");
 
@@ -8455,7 +8458,9 @@ if (isUploading) return;
      ? primarySavedProfile.customer_number || primarySavedProfile.account_number
      : mergedUploadProfile?.customer_number || mergedUploadProfile?.account_number
    ),
-   policy_number: savedUploadPolicy || mergedAccountKey || chooseSafePolicyNumber(mergedUploadProfile?.policy_number),
+   policy_number: savedUploadPolicy || (verifiedUpload
+    ? mergedUploadProfile?.policy_number
+    : mergedAccountKey || chooseSafePolicyNumber(mergedUploadProfile?.policy_number)),
 
    effective_date:
     mergedUploadProfile?.effective_date ||
@@ -8514,7 +8519,7 @@ if (isUploading) return;
   };
   const uploadedFileNames = selectedFiles.map((file) => file.name).join(", ");
 
-  const combinedClaims = uploadResults.flatMap((item) =>
+  const combinedClaims = displayUploadResults.flatMap((item) =>
    firstNonEmptyArray(
     item?.saved_claim_rows,
     item?.claims,
@@ -8524,7 +8529,7 @@ if (isUploading) return;
    )
   );
 
-  const combinedPolicies = uploadResults.flatMap((item) =>
+  const combinedPolicies = displayUploadResults.flatMap((item) =>
    firstNonEmptyArray(
     item?.policies,
     item?.profile?.policies,
@@ -8549,7 +8554,7 @@ if (isUploading) return;
      ...(primaryProfile || {}),
      ...((allUploadProfiles || []).reduce((acc: any, item: any) => ({...acc,...(item || {}) }), {})),
      },
-     policies: lossqForceDatesOntoPolicyRows(combinedPolicies, {
+     policies: verifiedUpload ? combinedPolicies : lossqForceDatesOntoPolicyRows(combinedPolicies, {
       effective_date:
        mergedUploadProfile?.effective_date ||
        mergedUploadProfile?.policy_effective_date ||
@@ -8662,7 +8667,7 @@ if (isUploading) return;
    primaryProfile?.raw_text ||
    "";
 
-  const extractedExposureInputs = extractExposureInputsFromUploadText(uploadRawText);
+  const extractedExposureInputs = verifiedUpload ? {} : extractExposureInputsFromUploadText(uploadRawText);
   const uploadValidation = primaryProfile?.validation || primaryData?.validation || {};
   for (const field of Object.keys(extractedExposureInputs)) {
    if (isManagedExposureField(field, uploadValidation)) {
@@ -8756,7 +8761,7 @@ if (isUploading) return;
     primaryData?.policy_number
    );
 
-   if (!savedUploadPolicy && safeUploadedProfilePolicy) {
+   if (!verifiedUpload && !savedUploadPolicy && safeUploadedProfilePolicy) {
     uploadedProfile.policy_number = safeUploadedProfilePolicy;
    }
 
@@ -8767,7 +8772,7 @@ if (isUploading) return;
    );
 
    // LOSSQ_UPLOADED_PROFILE_POLICY_ACCOUNT_SAFETY_NET_V1
-   if (!savedUploadPolicy && lossqLooksLikeAccountIdentifier(uploadedProfile.policy_number)) {
+   if (!verifiedUpload && !savedUploadPolicy && lossqLooksLikeAccountIdentifier(uploadedProfile.policy_number)) {
     const actualUploadedPolicy = lossqChooseActualPolicyNumber(
     ...(Array.isArray(uploadedProfile?.policies)
       ? uploadedProfile.policies.map((p: any) => p?.policy_number)
@@ -8794,7 +8799,7 @@ if (isUploading) return;
     mergedUploadProfile?.policy_number
    );
 
-   if (!savedUploadPolicy && safeMainAccountKey) {
+   if (!verifiedUpload && !savedUploadPolicy && safeMainAccountKey) {
     uploadedProfile.policy_number = safeMainAccountKey;
    }
 
@@ -8815,7 +8820,7 @@ if (isUploading) return;
     parsed_claims: uploadedProfile.parsed_claims,
    });
 
-   uploadedProfile.evaluation_date = getBestEvaluationDate(uploadedProfile);
+   if (!verifiedUpload) uploadedProfile.evaluation_date = getBestEvaluationDate(uploadedProfile);
 
 
    resetProfileAnalyticsState({
@@ -8932,7 +8937,7 @@ setLazyLoadedTools,
 
    try {
 
-    if (!primarySavedProfile?.id && mergedUploadProfile && typeof mergedUploadProfile === "object") {
+    if (!verifiedUpload && !primarySavedProfile?.id && mergedUploadProfile && typeof mergedUploadProfile === "object") {
 
      const profileSavePayload = {
 
@@ -11998,8 +12003,7 @@ const modelChartNarrative =
           label="Producing Agency"
           value={lossqProducingAgencyFromObject({
            // LOSSQ_DASHBOARD_PRODUCING_AGENCY_FROM_SETTINGS_V1
-           // Dashboard Account Snapshot should match Settings / Company Info first,
-           // then fall back to uploaded profile-specific agency values.
+           // Prefer the uploaded producing agency; company settings are fallback only.
           ...(profile || {}),
           ...(displayProfile || {}),
            dashboardIdentity,
@@ -12021,6 +12025,10 @@ const modelChartNarrative =
             dashboardIdentity?.agency_profile ||
             {},
            agency_name:
+            displayProfile?.producing_agency ||
+            displayProfile?.agency_name ||
+            profile?.producing_agency ||
+            profile?.agency_name ||
             dashboardIdentity?.organization?.agency_name ||
             dashboardIdentity?.organization?.company_name ||
             dashboardIdentity?.organization?.organization_name ||
