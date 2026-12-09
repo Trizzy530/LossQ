@@ -8396,6 +8396,10 @@ if (isUploading) return;
   }
 
   const primaryData = uploadResults[uploadResults.length - 1] || {};
+  const primarySavedProfile = primaryData.profile_auto_populated
+   ? primaryData.profile || primaryData.account_profile
+   : null;
+  const savedUploadPolicy = chooseSafePolicyNumber(primarySavedProfile?.policy_number);
 
   const allUploadProfiles = uploadResults
   .map((item) => item?.profile || item?.account_profile || item?.accountProfile || {})
@@ -8443,12 +8447,15 @@ if (isUploading) return;
 
   const primaryProfile = {
   ...mergedUploadProfile,
+  ...primarySavedProfile,
    // LOSSQ_PRIMARY_PROFILE_ACCOUNT_FIELDS_ARE_NOT_POLICY_FIELDS_V2
-   account_number: lossqCleanAccountNumber(mergedUploadProfile?.account_number),
+   account_number: lossqCleanAccountNumber(primarySavedProfile?.account_number ?? mergedUploadProfile?.account_number),
    customer_number: lossqCleanAccountNumber(
-    mergedUploadProfile?.customer_number || mergedUploadProfile?.account_number
+    primarySavedProfile
+     ? primarySavedProfile.customer_number || primarySavedProfile.account_number
+     : mergedUploadProfile?.customer_number || mergedUploadProfile?.account_number
    ),
-   policy_number: mergedAccountKey || chooseSafePolicyNumber(mergedUploadProfile?.policy_number) || "",
+   policy_number: savedUploadPolicy || mergedAccountKey || chooseSafePolicyNumber(mergedUploadProfile?.policy_number),
 
    effective_date:
     mergedUploadProfile?.effective_date ||
@@ -8749,7 +8756,7 @@ if (isUploading) return;
     primaryData?.policy_number
    );
 
-   if (safeUploadedProfilePolicy) {
+   if (!savedUploadPolicy && safeUploadedProfilePolicy) {
     uploadedProfile.policy_number = safeUploadedProfilePolicy;
    }
 
@@ -8760,7 +8767,7 @@ if (isUploading) return;
    );
 
    // LOSSQ_UPLOADED_PROFILE_POLICY_ACCOUNT_SAFETY_NET_V1
-   if (lossqLooksLikeAccountIdentifier(uploadedProfile.policy_number)) {
+   if (!savedUploadPolicy && lossqLooksLikeAccountIdentifier(uploadedProfile.policy_number)) {
     const actualUploadedPolicy = lossqChooseActualPolicyNumber(
     ...(Array.isArray(uploadedProfile?.policies)
       ? uploadedProfile.policies.map((p: any) => p?.policy_number)
@@ -8787,7 +8794,7 @@ if (isUploading) return;
     mergedUploadProfile?.policy_number
    );
 
-   if (safeMainAccountKey) {
+   if (!savedUploadPolicy && safeMainAccountKey) {
     uploadedProfile.policy_number = safeMainAccountKey;
    }
 
@@ -8925,7 +8932,7 @@ setLazyLoadedTools,
 
    try {
 
-    if (mergedUploadProfile && typeof mergedUploadProfile === "object") {
+    if (!primarySavedProfile?.id && mergedUploadProfile && typeof mergedUploadProfile === "object") {
 
      const profileSavePayload = {
 
@@ -9051,7 +9058,7 @@ setLazyLoadedTools,
   // LOSSQ_BACKEND_TRUTH_CLAIM_ROWS_V2: do not overwrite backend claims with upload response rows.
 
   // LOSSQ_UPLOAD_RELOAD_POLICY_NUMBER_MUST_NOT_BE_ACCOUNT_NUMBER_V1
-  const uploadedPolicyNumber = lossqChooseActualPolicyNumber(
+  const uploadedPolicyNumber = savedUploadPolicy || lossqChooseActualPolicyNumber(
   ...(Array.isArray(allUploadProfiles)
     ? allUploadProfiles.flatMap((item: any) =>
       Array.isArray(item?.policies)

@@ -4069,15 +4069,19 @@ def lossq_parse_label_based_pdf_loss_run_v1(file_path: str):
 
   claim_lines = []
   in_claims = False
+  inline_claim_labels = "|".join(
+    re.escape(label) for label, field in claim_field_map.items()
+    if field not in {"cause_of_loss", "description"}
+  )
   for raw_line in raw_text.splitlines():
     line = clean(raw_line)
     if re.match(r"^claim number\s*:", line, re.I):
       in_claims = True
-    if in_claims and re.fullmatch(r"(?:report|claim) totals\s*:?", line, re.I):
+    if in_claims and re.fullmatch(r"(?:report|claim) totals(?:\s*[:|].*)?", line, re.I):
       break
-    if re.match(r"^(?:status|paid(?: amount)?)\s*:", line, re.I):
+    if in_claims and re.match(rf"^(?:{inline_claim_labels})\s*:", line, re.I):
       claim_lines.extend(
-        re.split(r"\s{2,}(?=(?:Date of Loss|Loss Date|Reserve|Total Incurred|Incurred)\s*:)", raw_line.strip(), flags=re.I)
+        re.split(rf"\s{{2,}}(?=(?:{inline_claim_labels})\s*:)", raw_line.strip(), flags=re.I)
       )
     else:
       claim_lines.append(line)
@@ -5100,6 +5104,11 @@ def lossq_pdf_full_claim_block_extract_before_save_v1(file_path, parsed_claims=N
   seen = set()
 
   for block in blocks:
+    summary_start = next((
+      index for index, line in enumerate(block)
+      if re.match(r"(?i)^(?:report|claim) totals(?:\s*[:|]|$)", line)
+    ), len(block))
+    block = block[:summary_start]
     data = values_from_block(block)
 
     claim_number = clean_claim_number(
@@ -5125,8 +5134,8 @@ def lossq_pdf_full_claim_block_extract_before_save_v1(file_path, parsed_claims=N
       or data.get("lob")
     )
 
-    paid = money(data.get("paid") or data.get("paidamount"))
-    reserve = money(data.get("reserve") or data.get("reserveamount"))
+    paid = money(data.get("paidamount") or data.get("paid"))
+    reserve = money(data.get("reserveamount") or data.get("reserve"))
     total = money(
       data.get("totalincurred")
       or data.get("grossincurred")
@@ -5136,7 +5145,7 @@ def lossq_pdf_full_claim_block_extract_before_save_v1(file_path, parsed_claims=N
     if not total and (paid or reserve):
       total = paid + reserve
 
-    status = clean(data.get("status") or data.get("claimstatus"))
+    status = clean(data.get("claimstatus") or data.get("status"))
     if status:
       if status.lower() in {"open", "opened"}:
         status = "Open"
@@ -18922,14 +18931,16 @@ def lossq_us_pdf_policy_claim_table_repair_v1(file_path, parsed_claims=None, par
     [r"\bLOSS\s+SUMMARY\b", r"\bREPORT\s+TOTALS\b", r"\bUNDERWRITING\s+NOTES\b", r"\bEND\s+OF\s+LOSS\s+RUN\b"],
   )
 
-  existing_claim_ids = {
-    clean(claim.get("claim_number")).upper()
+  existing_claim_keys = {
+    (clean(claim.get("claim_number")).upper(), clean(claim.get("policy_number")).upper())
     for claim in parsed_claims
     if isinstance(claim, dict)
     and clean(claim.get("policy_number"))
     and clean(claim.get("date_of_loss") or claim.get("loss_date"))
+    and clean(claim.get("status") or claim.get("claim_status"))
     and claim.get("total_incurred") not in (None, "")
   }
+  existing_claim_ids = {claim_number for claim_number, _ in existing_claim_keys}
   for block in re.split(r"(?i)\bClaim\s+Block\s+\d+\b", claim_block_section):
     claim_number_match = (
       re.search(r"(?im)^\s*Claim\s+Number\s*:\s*([A-Z0-9._/-]+)", block)
@@ -18942,7 +18953,11 @@ def lossq_us_pdf_policy_claim_table_repair_v1(file_path, parsed_claims=None, par
       or re.search(r"(?im)\bPolicy\s+Number\s*$\s*^\s*([A-Z0-9._/-]+)", block)
       or re.search(r"(?im)^\s*Claim\s+Number\s*$\s*^\s*[A-Z0-9._/-]+\s+Policy\s+Number\s*$\s*^\s*([A-Z0-9._/-]+)", block)
     )
-    if not policy_match and claim_number_match.group(1).upper() in existing_claim_ids:
+    claim_number_key = claim_number_match.group(1).upper()
+    if (
+      (not policy_match and claim_number_key in existing_claim_ids)
+      or (policy_match and (claim_number_key, policy_match.group(1).upper()) in existing_claim_keys)
+    ):
       continue
     def block_label_value(*labels):
       for label in labels:
@@ -28809,20 +28824,21 @@ async def save_uploaded_files(files, policy_number, db, current_user):
     effective_exposure = merge_exposure_values(response_validation, saved_validation)
     profile_response.update(effective_exposure)
     profile_response["validation"] = response_validation
+    profile_response["policy_number"] = profile.policy_number
   profile_response["id"] = account_profile_id
   profile_response["account_profile_id"] = account_profile_id
   profile_response["selected_profile_id"] = account_profile_id
-  profile_response["selected_policy_number"] = profile_data.get("policy_number")
+  profile_response["selected_policy_number"] = profile_response.get("policy_number")
 
   return {
     "message": "Loss run file(s) uploaded successfully",
     "saved_claims": total_saved,
     "duplicates_skipped": total_duplicates_skipped,
-    "policy_number": profile_data.get("policy_number"),
+    "policy_number": profile_response.get("policy_number"),
     "account_number": profile_data.get("account_number"),
     "account_profile_id": account_profile_id,
     "selected_profile_id": account_profile_id,
-    "selected_policy_number": profile_data.get("policy_number"),
+    "selected_policy_number": profile_response.get("policy_number"),
     "profile_auto_populated": bool(profile),
     "profile": profile_response,
     "account_profile": profile_response,

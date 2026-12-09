@@ -1727,7 +1727,11 @@ def get_account_profile_by_policy(policy_number: str, current_user: dict = Depen
         if organization_id is not None:
             query = query.filter(AccountProfile.organization_id == organization_id)
 
-        profiles = query.all()
+        profiles = query.order_by(AccountProfile.id.desc()).all()
+
+        for profile in profiles:
+            if key and key.upper() == clean_value(profile.policy_number).upper():
+                return lossq_account_profile_to_dict(profile)
 
         for profile in profiles:
             profile_keys = [
