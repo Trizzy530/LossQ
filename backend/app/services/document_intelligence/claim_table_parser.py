@@ -17,6 +17,7 @@ from .utils import (
 
 
 CLAIM_PATTERN = CLAIM_RE
+STATUS_BOUNDARY = r"[ \t]+(?:Open|Closed|Reopened|Pending|Denied|Reported)\b"
 
 
 def detect_status(text: str) -> str:
@@ -58,7 +59,7 @@ def extract_claim_number(text: str) -> str:
     if label:
         # A reconstructed row can contain the next field on the same line.
         value = re.split(
-            r"[\r\n|;]|[ \t]+[A-Z][A-Z \t]{0,30}:",
+            rf"[\r\n|;]|[ \t]+[A-Z][A-Z \t]{{0,30}}:|{STATUS_BOUNDARY}",
             (text or "")[label.end():],
             maxsplit=1,
             flags=re.I,
@@ -70,7 +71,7 @@ def extract_claim_number(text: str) -> str:
         ) or CLAIM_PATTERN.search(value)
         return normalize_claim_number(match.group(0)) if match else ""
 
-    status = re.search(r"[ \t]+(?:Open|Closed|Reopened|Pending|Denied|Reported)\b", text or "", re.I)
+    status = re.search(STATUS_BOUNDARY, text or "", re.I)
     candidate = (text or "")[:status.start()] if status else text or ""
     match = CLAIM_PATTERN.search(candidate)
     return normalize_claim_number(match.group(0)) if match else ""

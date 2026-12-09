@@ -1,9 +1,25 @@
+import os
 import unittest
+from io import BytesIO
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from unittest.mock import patch
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+os.environ.setdefault("SECRET_KEY", "test-only-lossq-secret")
+
+from app.auth_utils import get_current_user
+from app.database import Base
+from app.models.claim import Claim
+from app.models.organization import Organization
+from app.routes import upload
+from app.services.document_intelligence.claim_table_parser import extract_claim_number
 from app.services.reconciled_pdf import StructuredPDFError, parse_reconciled_pdf
 from app.services.single_policy_pdf import parse_single_policy_layout
 
@@ -26,18 +42,32 @@ Report Totals
 Paid: $0.00 Reserve: $0.00 Total Incurred: $0.00
 """
 
+TWO_POLICY_ROWS = """Claim Number    Policy Number    Status    Loss Date     Paid     Reserve    Incurred
+ZY-76543        POLICY-5550      Closed    23/05/2025    $42.25   $0.00      $42.25
+Claim Number: ZY-76544 | Policy Number: POLICY-7770 | Status: Open
+Date of Loss: 24/05/2025
+Paid: $0.00 Reserve: $10.00 Total Incurred: $10.00
+Report Totals | Claims: 2 | Paid: $42.25 | Reserve: $10.00 | Total Incurred: $52.25
+"""
+
+
+def make_pdf(text):
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer)
+    lines = pdf.beginText(25, 750)
+    lines.setFont("Courier", 7)
+    for line in text.splitlines():
+        lines.textLine(line)
+    pdf.drawText(lines)
+    pdf.save()
+    return buffer.getvalue()
+
 
 class SinglePolicyPDFTests(unittest.TestCase):
     def test_pdf_entry_point_and_reordered_columns(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "property.pdf"
-            pdf = canvas.Canvas(str(path))
-            text = pdf.beginText(25, 750)
-            text.setFont("Courier", 7)
-            for line in (PROFILE + TABLE).splitlines():
-                text.textLine(line)
-            pdf.drawText(text)
-            pdf.save()
+            path.write_bytes(make_pdf(PROFILE + TABLE))
             claims, profile = parse_reconciled_pdf(path)
 
         self.assertEqual(profile["policy_numbers"], ["POLICY-5550"])
@@ -67,3 +97,58 @@ class SinglePolicyPDFTests(unittest.TestCase):
         text = PROFILE + BLOCK.replace("Report Totals", "Report Totals | Claims: 2")
         with self.assertRaises(StructuredPDFError):
             parse_single_policy_layout(text)
+
+    def test_unlabeled_status_after_labeled_claim_id(self):
+        self.assertEqual(extract_claim_number("Claim Number: WC-82901 Open"), "WC-82901")
+        self.assertEqual(extract_claim_number("Claim Number: WC-82901 Status: Open"), "WC-82901")
+
+
+class PDFPolicyAssignmentUploadTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        self.session = sessionmaker(bind=engine)
+        Base.metadata.create_all(bind=engine)
+        with self.session.begin() as db:
+            db.add(Organization(id=1, name="Test Brokerage"))
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        upload_dir = patch.object(upload, "UPLOAD_DIR", folder.name)
+        upload_dir.start()
+        self.addCleanup(upload_dir.stop)
+        app = FastAPI()
+        app.include_router(upload.router)
+
+        def test_db():
+            with self.session() as db:
+                yield db
+
+        app.dependency_overrides[upload.get_db] = test_db
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 1, "organization_id": 1, "role": "owner", "email": "owner@example.com",
+        }
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+    def test_two_explicit_policies_are_persisted_on_their_claims(self):
+        response = self.client.post("/upload/loss-run", files={
+            "file": ("two-policies.pdf", make_pdf(PROFILE + TWO_POLICY_ROWS), "application/pdf"),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["profile"]["policy_numbers"], ["POLICY-5550", "POLICY-7770"])
+        with self.session() as db:
+            saved = {row.claim_number: row.policy_number for row in db.query(Claim).all()}
+        self.assertEqual(saved, {"ZY-76543": "POLICY-5550", "ZY-76544": "POLICY-7770"})
+
+    def test_ambiguous_policy_change_does_not_save_claims(self):
+        text = TWO_POLICY_ROWS.replace(
+            "Claim Number: ZY-76544 | Policy Number: POLICY-7770 | Status: Open",
+            "Policy Number: POLICY-7770\nClaim Number: ZY-76544 | Status: Open",
+        )
+        response = self.client.post("/upload/loss-run", files={
+            "file": ("ambiguous-policies.pdf", make_pdf(PROFILE + text), "application/pdf"),
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("ambiguous policy", response.json()["detail"])
+        with self.session() as db:
+            self.assertEqual(db.query(Claim).count(), 0)

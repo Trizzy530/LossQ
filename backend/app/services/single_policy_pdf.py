@@ -1,4 +1,4 @@
-"""Read single-policy loss runs with labeled claim blocks or claim tables."""
+"""Read claim blocks and tables with a default policy and explicit row overrides."""
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -100,11 +100,14 @@ def _financials(fields, ocr):
 
 def parse_single_policy_layout(text, *, ocr=False):
     profile_fields = {}
+    header_policies = set()
     rows = []
     totals = {}
     columns = None
     current = None
     in_totals = False
+    claims_after_totals = False
+    conflicting_policy_fields = False
     required = {"claim", "status", "loss", *AMOUNTS}
     for line in text.splitlines():
         if not line.strip():
@@ -113,19 +116,27 @@ def parse_single_policy_layout(text, *, ocr=False):
         if total:
             in_totals = True
             line = line[total.end():]
-        fields = dict(_fields(line, ocr, {"count", *AMOUNTS} if in_totals else None))
+        labeled_fields = list(_fields(line, ocr))
+        fields = dict(labeled_fields)
+        line_policies = {_id(value, ocr, policy=True) for field, value in labeled_fields if field == "policy"}
+        if "claim" in fields:
+            conflicting_policy_fields |= len(line_policies) > 1
+        else:
+            header_policies.update(line_policies)
         cells = _cells(line)
         header = tuple(KEYS.get(_key(cell)) for cell in cells)
         recognized = [field for field in header if field is not None]
         if required.issubset(header) and len(set(recognized)) == len(recognized):
             columns = header
             continue
+        table_row = columns and len(cells) > columns.index("claim") and _identifier(cells[columns.index("claim")])
         if in_totals:
-            totals.update(fields)
+            claims_after_totals |= "claim" in fields or bool(table_row)
+            totals.update(_fields(line, ocr, {"count", *AMOUNTS}))
         elif "claim" in fields:
             current = fields
             rows.append(current)
-        elif columns and len(cells) > columns.index("claim") and _identifier(cells[columns.index("claim")]):
+        elif table_row:
             if len(cells) == len(columns):
                 current = dict(zip(columns, cells))
                 rows.append(current)
@@ -133,16 +144,15 @@ def parse_single_policy_layout(text, *, ocr=False):
                 rows.append({})
                 current = None
         elif current is not None:
-            current.update(fields)
+            current.update({key: value for key, value in fields.items() if key != "policy"})
         elif not rows:
-            for field, value in fields.items():
-                if field == "policy" and field in profile_fields and value != profile_fields[field]:
-                    return None
-                profile_fields[field] = value
+            profile_fields.update(fields)
 
     currency = profile_fields.get("currency", "").upper()
     if not rows or not in_totals or currency not in {"USD", "CAD"}:
         return None
+    _require(len(header_policies) <= 1 and not claims_after_totals and not conflicting_policy_fields,
+             "The PDF has ambiguous policy assignments or claims after the report totals. Review before uploading.")
     if not all(profile_fields.get(k) for k in ("policy", "account", "insured", "carrier", "coverage")):
         return None
 
@@ -152,9 +162,14 @@ def parse_single_policy_layout(text, *, ocr=False):
     coverage = profile_fields["coverage"]
     warnings = []
     claims = {}
+    policies = {policy: {"line_of_business": coverage, "claim_count": 0, "total_incurred": Decimal(0)}}
     for row in rows:
+        claim_policy = _id(row["policy"], ocr, policy=True) if "policy" in row else policy
+        _require(_identifier(claim_policy) and claim_policy != account, "Invalid or missing claim policy identifier.")
         number = _id(row.get("claim", ""), ocr)
-        _require(_identifier(number) and number not in claims and number not in {policy, account}, "Invalid or duplicate claim identifier.")
+        key = (number, claim_policy)
+        _require(_identifier(number) and key not in claims and number not in {policy, account, claim_policy},
+                 "Invalid or duplicate claim identifier.")
         status = row.get("status", "").lower()
         if ocr and status not in {"open", "closed"}:
             status = next(iter(get_close_matches(status, ("open", "closed"), n=1, cutoff=.8)), "")
@@ -167,9 +182,15 @@ def parse_single_policy_layout(text, *, ocr=False):
             warnings.append(f"Could not verify OCR date for {number} loss.")
         elif not ocr:
             _require(dates["date_of_loss"] is not None, "Claim date of loss is missing.")
-        claims[number] = {
-            "claim_number": number, "policy_number": policy, "status": status.title(),
-            "line_of_business": coverage, "claim_type": coverage, **dates,
+        claim_coverage = row.get("coverage") or (coverage if claim_policy == policy else "")
+        policy_summary = policies.setdefault(claim_policy, {
+            "line_of_business": claim_coverage, "claim_count": 0, "total_incurred": Decimal(0),
+        })
+        policy_summary["claim_count"] += 1
+        policy_summary["total_incurred"] += incurred
+        claims[key] = {
+            "claim_number": number, "policy_number": claim_policy, "status": status.title(),
+            "line_of_business": claim_coverage, "claim_type": claim_coverage, **dates,
             "paid_amount": float(paid), "reserve_amount": float(reserve), "total_incurred": float(incurred),
             "description": row.get("description", ""), "litigation": row.get("litigation", "").lower() == "yes",
         }
@@ -185,17 +206,20 @@ def parse_single_policy_layout(text, *, ocr=False):
              for key in ("effective", "expiration", "evaluation")}
     insured = profile_fields["insured"]
     carrier = profile_fields["carrier"]
-    policy_row = dict(policy_number=policy, coverage=coverage, line_of_business=coverage, carrier_name=carrier,
-                      claim_count=len(claims), total_incurred=float(reported[2]), **dates)
+    policy_rows = [
+        dict(summary, policy_number=number, coverage=summary["line_of_business"], carrier_name=carrier,
+             total_incurred=float(summary["total_incurred"]), **(dates if number == policy else {}))
+        for number, summary in policies.items()
+    ]
     profile = dict(
         business_name=insured, insured_name=insured, named_insured=insured,
         carrier=carrier, carrier_name=carrier, writing_carrier=carrier,
         account_number=account, customer_number=account, policy_number=policy, main_policy=policy,
-        policy_numbers=[policy], policies=[policy_row], state=state[0].upper() if state else "",
+        policy_numbers=list(policies), policies=policy_rows, state=state[0].upper() if state else "",
         country="Canada" if currency == "CAD" else "United States", currency=currency, **dates,
         validation={
             "structured_reconciled": True, "structured_pdf_reconciled": True,
-            "claim_count": len(claims), "policy_count": 1, "ocr_used": ocr,
+            "claim_count": len(claims), "policy_count": len(policies), "ocr_used": ocr,
             "extraction_warnings": warnings,
             "reported_totals": dict(zip(("reported_total_paid", "reported_total_reserve", "reported_total_incurred"), map(float, reported))),
             "calculated_total_incurred": float(calculated[2]),
