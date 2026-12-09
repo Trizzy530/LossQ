@@ -8036,6 +8036,46 @@ function lossqPhysicianCountDisplayValueV1(displayProfile: any, profile: any, po
   return rawLimits;
  };
 
+function exposureInputWithPdfReset(
+ field: "payroll" | "employee_count" | "experience_mod" | "current_premium",
+ label: string,
+) {
+ const pdfValues = displayProfile?.validation?.pdf_exposure_values;
+ const overrides = displayProfile?.validation?.exposure_overrides;
+ const updates = profile?.exposure_override_updates || {};
+ const hasUpdate = Object.prototype.hasOwnProperty.call(updates, field);
+ const hasOverride = hasUpdate ? updates[field] !== null : Object.prototype.hasOwnProperty.call(overrides || {}, field);
+ const value = hasUpdate
+  ? updates[field] ?? pdfValues?.[field] ?? ""
+  : hasOverride
+   ? overrides[field]
+   : pdfValues
+    ? pdfValues[field] ?? ""
+    : displayProfile?.[field] || deriveExposureInputsFromPolicyRows(profile)?.[field] ||
+      (field === "experience_mod" ? editableProfileValue("mod") : "");
+
+ function edit(nextValue: string | null) {
+  const effective = nextValue ?? pdfValues?.[field] ?? "";
+  setProfile((previous: AnyObject) => ({
+   ...previous,
+   [field]: effective,
+   ...(field === "experience_mod" ? { mod: effective } : {}),
+   exposure_override_updates: { ...previous?.exposure_override_updates, [field]: nextValue },
+  }));
+ }
+
+ return (
+  <div>
+   <Input label={label} value={String(value)} onChange={edit} />
+   {pdfValues && hasOverride && (
+    <button type="button" className="mt-2 text-sm text-blue-200 underline" onClick={() => edit(null)}>
+     {pdfValues[field] ? `Reset ${label} to PDF value` : `Clear ${label} override`}
+    </button>
+   )}
+  </div>
+ );
+}
+
 function autoFillExposureInputsFromUpload() {
  // LOSSQ_EXPOSURE_AUTOFILL_HANDLER_FORCE_UI_UPDATE_V2
  const selectedPolicyForExposure = String(
@@ -8116,6 +8156,11 @@ function autoFillExposureInputsFromUpload() {
   };
 
   Object.entries(extracted).forEach(([key, value]) => {
+   if (
+    (next.validation?.pdf_exposure_values && ["payroll", "employee_count", "experience_mod", "mod", "current_premium"].includes(key)) ||
+    Object.prototype.hasOwnProperty.call(next.exposure_override_updates || {}, key) ||
+    Object.prototype.hasOwnProperty.call(next.validation?.exposure_overrides || {}, key)
+   ) return;
    const clean = String(value || "").trim();
    if (!clean) return;
 
@@ -8213,8 +8258,9 @@ async function saveExposureInputs() {
       }
      : nextProfile;
 
-   setProfile(savedProfile);
-   updateProfileList([savedProfile]);
+   const persistedProfile = { ...savedProfile, exposure_override_updates: undefined };
+   setProfile(persistedProfile);
+   updateProfileList([persistedProfile]);
 
    const savedPolicy =
     savedProfile?.policy_number ||
@@ -8595,6 +8641,15 @@ if (isUploading) return;
    "";
 
   const extractedExposureInputs = extractExposureInputsFromUploadText(uploadRawText);
+  const uploadValidation = primaryProfile?.validation || primaryData?.validation || {};
+  for (const field of ["payroll", "employee_count", "experience_mod", "mod", "current_premium"]) {
+   if (
+    uploadValidation.pdf_exposure_values ||
+    Object.prototype.hasOwnProperty.call(uploadValidation.exposure_overrides || {}, field === "mod" ? "experience_mod" : field)
+   ) {
+    delete extractedExposureInputs[field];
+   }
+  }
 
   const cleanCarrierName = chooseCleanCarrier(
    primaryProfile?.carrier_name,
@@ -8668,7 +8723,7 @@ if (isUploading) return;
      fallbackPolicies
     ),
 
-    validation: primaryData?.validation || primaryProfile?.validation || {},
+    validation: uploadValidation,
    };
 
 
@@ -12187,7 +12242,7 @@ const modelChartNarrative =
        </div>
 
        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        <Input label="Current Premium" value={displayProfile?.current_premium || profile?.current_premium || deriveExposureInputsFromPolicyRows(profile)?.current_premium || ""} onChange={(v) => setProfile({...profile, current_premium: v })} />
+        {exposureInputWithPdfReset("current_premium", "Current Premium")}
         <Input label="Expiring Premium" value={displayProfile?.expiring_premium || profile?.expiring_premium || deriveExposureInputsFromPolicyRows(profile)?.expiring_premium || ""} onChange={(v) => setProfile({...profile, expiring_premium: v })} />
         <Input label="Target Renewal Premium" value={displayProfile?.target_renewal_premium || profile?.target_renewal_premium || deriveExposureInputsFromPolicyRows(profile)?.target_renewal_premium || ""} onChange={(v) => setProfile({...profile, target_renewal_premium: v })} />
 
@@ -12199,11 +12254,11 @@ const modelChartNarrative =
         <Input label="Deductible" value={displayProfile?.deductible || profile?.deductible || deriveExposureInputsFromPolicyRows(profile)?.deductible || ""} onChange={(v) => setProfile({...profile, deductible: v })} />
         <Input label="Retention / SIR" value={displayProfile?.retention || profile?.retention || deriveExposureInputsFromPolicyRows(profile)?.retention || ""} onChange={(v) => setProfile({...profile, retention: v })} />
 
-        <Input label="Payroll" value={displayProfile?.payroll || profile?.payroll || deriveExposureInputsFromPolicyRows(profile)?.payroll || ""} onChange={(v) => setProfile({...profile, payroll: v })} />
+        {exposureInputWithPdfReset("payroll", "Payroll")}
         <Input label="Revenue / Sales" value={profile?.revenue || editableProfileValue("sales")} onChange={(v) => setProfile({...profile, revenue: v, sales: v })} />
         <Input label="Receipts" value={displayProfile?.receipts || profile?.receipts || deriveExposureInputsFromPolicyRows(profile)?.receipts || ""} onChange={(v) => setProfile({...profile, receipts: v })} />
 
-        <Input label="Employee Count" value={displayProfile?.employee_count || profile?.employee_count || deriveExposureInputsFromPolicyRows(profile)?.employee_count || ""} onChange={(v) => setProfile({...profile, employee_count: v })} />
+        {exposureInputWithPdfReset("employee_count", "Employee Count")}
 
 
         {/* LOSSQ_FRONTEND_PHYSICIAN_EXPOSURE_INPUT_BOX_V1 */}
@@ -12230,7 +12285,7 @@ const modelChartNarrative =
 
         <Input label="Cargo Limit" value={displayProfile?.cargo_limit || profile?.cargo_limit || deriveExposureInputsFromPolicyRows(profile)?.cargo_limit || ""} onChange={(v) => setProfile({...profile, cargo_limit: v })} />
         <Input label="Umbrella / Excess Limit" value={displayProfile?.umbrella_limit || profile?.umbrella_limit || deriveExposureInputsFromPolicyRows(profile)?.umbrella_limit || ""} onChange={(v) => setProfile({...profile, umbrella_limit: v })} />
-        <Input label="Experience Mod" value={profile?.experience_mod || editableProfileValue("mod")} onChange={(v) => setProfile({...profile, experience_mod: v, mod: v })} />
+        {exposureInputWithPdfReset("experience_mod", "Experience Mod")}
 
         <Input label="Exposure Change %" value={displayProfile?.exposure_change_percent || profile?.exposure_change_percent || deriveExposureInputsFromPolicyRows(profile)?.exposure_change_percent || ""} onChange={(v) => setProfile({...profile, exposure_change_percent: v })} />
         <Input label="Cyber Revenue" value={displayProfile?.cyber_revenue || profile?.cyber_revenue || deriveExposureInputsFromPolicyRows(profile)?.cyber_revenue || ""} onChange={(v) => setProfile({...profile, cyber_revenue: v })} />

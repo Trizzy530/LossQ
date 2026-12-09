@@ -6,6 +6,7 @@ import shutil
 import os
 import json
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Any
 
 # LOSSQ_MARKET_INTELLIGENCE_IMPORT_V1
@@ -36,6 +37,8 @@ except Exception:
 import traceback
 from app.role_utils import require_permission
 from app.services.row_policy_preservation import preserve_row_policy_fields
+from app.services.document_intelligence.text_extractor import extract_text_from_pdf
+from app.services.exposure_overrides import exposure_validation, merge_exposure_values
 
 try:
   from app.services.excel_parser_service import parse_claims_from_excel
@@ -1729,7 +1732,7 @@ def extract_exposure_inputs_from_parsed_rows(rows):
   return profile
 
 
-def extract_exposure_inputs_from_raw_text(raw_text: str):
+def extract_exposure_inputs_from_raw_text(raw_text: str, *, pdf_autofill=False):
   # LOSSQ_ENABLE_AUTO_EXPOSURE_EXTRACTION_V3
   # Universal exposure extractor for labeled CSV, XLSX text, PDF text, premium worksheets, and policy schedules.
   import csv
@@ -1897,6 +1900,48 @@ def extract_exposure_inputs_from_raw_text(raw_text: str):
     "location_count",
     "unit_count",
   }
+
+  if pdf_autofill:
+    # Require complete, explicitly labeled values. Conflicting or unparseable
+    # occurrences make that field ambiguous across the uploaded PDFs.
+    labels = {
+      "payroll": "payroll",
+      "annualpayroll": "payroll",
+      "totalpayroll": "payroll",
+      "employees": "employee_count",
+      "employeecount": "employee_count",
+      "numberofemployees": "employee_count",
+      "experiencemod": "experience_mod",
+      "experiencemodifier": "experience_mod",
+      "experiencemodification": "experience_mod",
+      "emod": "experience_mod",
+      "currentpremium": "current_premium",
+      "currenttotalpremium": "current_premium",
+    }
+    integer = r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)"
+    candidates = {}
+    ambiguous = set()
+    for line in text_value.splitlines():
+      label, separator, value = line.partition(":")
+      field = labels.get(norm_key(label))
+      if not separator or not field:
+        continue
+      pattern = {
+        "employee_count": integer,
+        "experience_mod": r"[0-9]+(?:\.[0-9]+)?",
+      }.get(field, rf"(?:USD\s*)?\$?\s*{integer}(?:\.[0-9]{{1,2}})?")
+      value = value.strip()
+      if not re.fullmatch(pattern, value, re.I):
+        ambiguous.add(field)
+        continue
+      number = Decimal(re.sub(r"[^0-9.]", "", value))
+      values = candidates.setdefault(field, {})
+      values.setdefault(number, value)
+    return {
+      field: next(iter(values.values()))
+      for field, values in candidates.items()
+      if len(values) == 1 and field not in ambiguous
+    }
 
   def set_field(field, value):
     if not field or field not in field_map.values():
@@ -4038,7 +4083,22 @@ def lossq_parse_label_based_pdf_loss_run_v1(file_path: str):
     "litigation": "litigation",
   }
 
-  for line in lines:
+  claim_lines = []
+  in_claims = False
+  for raw_line in raw_text.splitlines():
+    line = clean(raw_line)
+    if re.match(r"^claim number\s*:", line, re.I):
+      in_claims = True
+    if in_claims and re.fullmatch(r"(?:report|claim) totals\s*:?", line, re.I):
+      break
+    if re.match(r"^(?:status|paid(?: amount)?)\s*:", line, re.I):
+      claim_lines.extend(
+        re.split(r"\s{2,}(?=(?:Date of Loss|Loss Date|Reserve|Total Incurred|Incurred)\s*:)", raw_line.strip(), flags=re.I)
+      )
+    else:
+      claim_lines.append(line)
+
+  for line in map(clean, claim_lines):
     m = re.match(r"^([^:]{2,80})\s*:\s*(.+)$", line)
     if not m:
       continue
@@ -18875,9 +18935,17 @@ def lossq_us_pdf_policy_claim_table_repair_v1(file_path, parsed_claims=None, par
 
   claim_block_section = section_between(
     r"\bCLAIM\s+DETAIL\b",
-    [r"\bLOSS\s+SUMMARY\b", r"\bUNDERWRITING\s+NOTES\b", r"\bEND\s+OF\s+LOSS\s+RUN\b"],
+    [r"\bLOSS\s+SUMMARY\b", r"\bREPORT\s+TOTALS\b", r"\bUNDERWRITING\s+NOTES\b", r"\bEND\s+OF\s+LOSS\s+RUN\b"],
   )
 
+  existing_claim_ids = {
+    clean(claim.get("claim_number")).upper()
+    for claim in parsed_claims
+    if isinstance(claim, dict)
+    and clean(claim.get("policy_number"))
+    and clean(claim.get("date_of_loss") or claim.get("loss_date"))
+    and claim.get("total_incurred") not in (None, "")
+  }
   for block in re.split(r"(?i)\bClaim\s+Block\s+\d+\b", claim_block_section):
     claim_number_match = (
       re.search(r"(?im)^\s*Claim\s+Number\s*:\s*([A-Z0-9._/-]+)", block)
@@ -18890,6 +18958,8 @@ def lossq_us_pdf_policy_claim_table_repair_v1(file_path, parsed_claims=None, par
       or re.search(r"(?im)\bPolicy\s+Number\s*$\s*^\s*([A-Z0-9._/-]+)", block)
       or re.search(r"(?im)^\s*Claim\s+Number\s*$\s*^\s*[A-Z0-9._/-]+\s+Policy\s+Number\s*$\s*^\s*([A-Z0-9._/-]+)", block)
     )
+    if not policy_match and claim_number_match.group(1).upper() in existing_claim_ids:
+      continue
     def block_label_value(*labels):
       for label in labels:
         match = (
@@ -20070,7 +20140,7 @@ def lossq_us_readable_loss_run_overlay_v1(file_path, parsed_claims=None, parsed_
   return repaired_claims, repaired_profile
 
 
-def upsert_account_profile(db: Session, profile_data: dict, current_user: dict):
+def upsert_account_profile(db: Session, profile_data: dict, current_user: dict, *, pdf_exposure_values=None):
   # LOSSQ_UPSERT_POLICY_SCHEDULE_SANITIZE_CALL_V6
   profile_data = lossq_sanitize_profile_policies_before_upsert_v6(profile_data)
   # LOSSQ_MARKET_INTELLIGENCE_PROFILE_APPLY_CALL_V1
@@ -20101,6 +20171,7 @@ def upsert_account_profile(db: Session, profile_data: dict, current_user: dict):
     db.query(AccountProfile)
    .filter(AccountProfile.organization_id == current_user["organization_id"])
    .filter(AccountProfile.policy_number == policy_number)
+   .with_for_update()
    .first()
   )
 
@@ -20156,10 +20227,20 @@ def upsert_account_profile(db: Session, profile_data: dict, current_user: dict):
   ]
 
   policies_json = serialize_json(profile_data.get("policies") or [], [])
-  validation_json = serialize_json(profile_data.get("validation") or {}, {})
+  validation = exposure_validation(profile_data.get("validation")).copy()
+  effective_exposure = merge_exposure_values(
+    validation,
+    exposure_validation(getattr(existing, "validation", None)),
+    pdf_values=pdf_exposure_values,
+  )
+  profile_data.update(effective_exposure)
+  validation_json = serialize_json(validation, {})
 
   if existing:
     for field in fields_to_save:
+      if field in effective_exposure:
+        setattr(existing, field, effective_exposure[field])
+        continue
       value = clean_profile_value(profile_data.get(field))
 
       if value and hasattr(existing, field):
@@ -26621,6 +26702,8 @@ async def save_uploaded_files(files, policy_number, db, current_user):
   uploaded_files = []
   all_parsed_claims = []
   direct_profile = {}
+  pdf_texts = []
+  single_pdf_policy = None
 
   upload_session_id = datetime.now().strftime("%Y%m%d%H%M%S")
   clean_input_policy = str(policy_number or "").strip()
@@ -26635,8 +26718,21 @@ async def save_uploaded_files(files, policy_number, db, current_user):
     with open(file_path, "wb") as buffer:
       shutil.copyfileobj(file.file, buffer)
 
+    if safe_filename.lower().endswith(".pdf"):
+      pdf_text, _ = extract_text_from_pdf(file_path)
+      pdf_texts.append(pdf_text)
+
     try:
       parsed_claims, parsed_profile = parse_file(file_path, safe_upload_filename or safe_filename)
+      if len(files) == 1 and pdf_texts:
+        initial_policies = parsed_profile.get("policies") or []
+        if len(initial_policies) == 1:
+          candidate = initial_policies[0]
+          labeled_numbers = re.findall(
+            r"(?im)^\s*Policy Number\s*:\s*([A-Z0-9._/-]+)[ \t]*$", pdf_texts[0]
+          )
+          if set(labeled_numbers) == {candidate.get("policy_number")}:
+            single_pdf_policy = candidate.copy()
       lossq_debug_upload_snapshot(
         "after_parse_file",
         parsed_claims,
@@ -28661,7 +28757,25 @@ async def save_uploaded_files(files, policy_number, db, current_user):
   parsed_profile = lossq_us_profile_market_format_cleanup_v1(file_path, parsed_profile if "parsed_profile" in locals() else {}, all_parsed_claims)
   direct_profile = lossq_us_profile_market_format_cleanup_v1(file_path, direct_profile, all_parsed_claims)
 
-  profile = upsert_account_profile(db, profile_data, current_user)
+  # Retain the explicit policy identifier when a later overlay shortens it.
+  # Account analysis retrieves claims using the persisted policy schedule.
+  if single_pdf_policy:
+    explicit_policy_number = single_pdf_policy["policy_number"]
+    claim_policy_numbers = {claim.get("policy_number") for claim in all_parsed_claims}
+    if claim_policy_numbers == {explicit_policy_number} and profile_data.get("policy_number") != explicit_policy_number:
+      profile_data.update(
+        policy_number=explicit_policy_number,
+        main_policy=explicit_policy_number,
+        main_policy_number=explicit_policy_number,
+        policy_numbers=[explicit_policy_number],
+        policies=[single_pdf_policy],
+        policy_schedule=[single_pdf_policy],
+      )
+
+  pdf_exposure_values = (
+    extract_exposure_inputs_from_raw_text("\n".join(pdf_texts), pdf_autofill=True) if pdf_texts else None
+  )
+  profile = upsert_account_profile(db, profile_data, current_user, pdf_exposure_values=pdf_exposure_values)
 
   record_audit_event(
     db,
@@ -28693,6 +28807,12 @@ async def save_uploaded_files(files, policy_number, db, current_user):
       account_profile_id = getattr(profile, "id", None)
 
   profile_response = dict(profile_data or {})
+  if profile is not None:
+    saved_validation = exposure_validation(profile.validation)
+    response_validation = exposure_validation(profile_response.get("validation")).copy()
+    effective_exposure = merge_exposure_values(response_validation, saved_validation)
+    profile_response.update(effective_exposure)
+    profile_response["validation"] = response_validation
   profile_response["id"] = account_profile_id
   profile_response["account_profile_id"] = account_profile_id
   profile_response["selected_profile_id"] = account_profile_id
@@ -28716,7 +28836,7 @@ async def save_uploaded_files(files, policy_number, db, current_user):
     "saved_claim_rows": all_parsed_claims,
     "parsed_claim_count": len(all_parsed_claims),
     "saved_claim_count": total_saved,
-    "validation": profile_data.get("validation") or {},
+    "validation": profile_response.get("validation") or {},
     "uploaded_files": uploaded_files,
   }
 
