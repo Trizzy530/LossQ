@@ -17,6 +17,7 @@ from .utils import (
 
 
 CLAIM_PATTERN = CLAIM_RE
+STATUS_BOUNDARY = r"[ \t]+(?:Open|Closed|Reopened|Pending|Denied|Reported)\b"
 
 
 def detect_status(text: str) -> str:
@@ -54,15 +55,25 @@ def detect_litigation(text: str) -> bool:
 
 def extract_claim_number(text: str) -> str:
     # Prefer explicit labels first, especially National General compact reports.
-    labeled = re.search(
-        r"Claim\s*Number\s*:\s*([A-Z]{1,6}[-\s]?[A-Z0-9]{2,12}[-\s]?[A-Z0-9]{3,12}(?:[-\s]?[A-Z0-9]{3,12})?)",
-        text or "",
-        re.I,
-    )
-    if labeled:
-        return normalize_claim_number(labeled.group(1))
+    label = re.search(r"Claim[ \t]*Number[ \t]*:[ \t]*", text or "", re.I)
+    if label:
+        # A reconstructed row can contain the next field on the same line.
+        value = re.split(
+            rf"[\r\n|;]|[ \t]+[A-Z][A-Z \t]{{0,30}}:|{STATUS_BOUNDARY}",
+            (text or "")[label.end():],
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        match = re.match(
+            r"[A-Z]{1,6}[- ]?[A-Z0-9]{2,12}[- ]?[A-Z0-9]{3,12}(?:[- ]?[A-Z0-9]{3,12})?",
+            value,
+            re.I,
+        ) or CLAIM_PATTERN.search(value)
+        return normalize_claim_number(match.group(0)) if match else ""
 
-    match = CLAIM_PATTERN.search(text or "")
+    status = re.search(STATUS_BOUNDARY, text or "", re.I)
+    candidate = (text or "")[:status.start()] if status else text or ""
+    match = CLAIM_PATTERN.search(candidate)
     return normalize_claim_number(match.group(0)) if match else ""
 
 
