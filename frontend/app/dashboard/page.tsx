@@ -4,6 +4,8 @@
 // LOSSQ_MANUAL_EXPOSURE_INPUTS_FRONTEND_REDEPLOY_V2
 
 import { useRouter } from "next/navigation";
+import SubmissionEvidence from "./submission-evidence";
+import LossRunComparison from "./loss-run-comparison";
 
 
 import { useEffect, useState, useRef, type ReactNode } from "react";
@@ -13182,6 +13184,17 @@ const modelChartNarrative =
     <ProfileDetail label="Policy" value={displayProfile?.policy_number || "-"} />
    </div>
   </div>
+
+  {submissionBuilder?.submission_evidence && (
+   <SubmissionEvidence
+    evidence={submissionBuilder.submission_evidence}
+    insured={submissionBuilder.account_profile?.business_name || ""}
+    carrier={submissionBuilder.account_profile?.carrier_name || ""}
+    policy={submissionBuilder.account_profile?.policy_number || ""}
+   />
+  )}
+
+  {profile?.id && <LossRunComparison key={profile.id} api={API} profileId={profile.id} />}
 
   <div className="grid grid-cols-1 md:grid-cols-4 gap-5 mb-8">
    <MetricCard title="Renewal Score" value={effectiveSummary?.renewal_score ?? "-"} />

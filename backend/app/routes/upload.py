@@ -19,6 +19,7 @@ except Exception as lossq_market_intelligence_import_error:
 from app.database import SessionLocal
 from app.models.claim import Claim
 from app.models.upload_history import UploadHistory
+from app.services.loss_run_versions import record_loss_run_version
 from app.models.account_profile import AccountProfile
 import re
 from app.services.audit import record_audit_event
@@ -26775,6 +26776,7 @@ def _save_reconciled_structured_pdf(
     resource_type="upload", resource_id=profile_data["policy_number"],
     details={"parser": "reconciled_structured", "saved_claims": len(claims),
              "validation": profile_data["validation"], "uploaded_files": uploaded})
+  record_loss_run_version(db, profile, [safe_filename], profile_data, claims)
   db.commit()
   db.refresh(profile)
   saved_validation = exposure_validation(profile.validation)
@@ -28928,6 +28930,7 @@ async def save_uploaded_files(files, policy_number, db, current_user):
     },
   )
 
+  record_loss_run_version(db, profile, [item["filename"] for item in uploaded_files], profile_data, all_parsed_claims)
   db.commit()
 
   account_profile_id = None

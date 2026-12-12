@@ -11,6 +11,7 @@ from datetime import datetime
 from app.database import SessionLocal
 from app.auth_utils import get_current_user
 from app.models.account_profile import AccountProfile
+from app.models.loss_run_version import LossRunVersion
 from app.models.upload_history import UploadHistory
 from app.models.claim import Claim
 from app.services.audit import record_audit_event
@@ -1805,6 +1806,7 @@ def delete_account_profile_by_policy(
         deleted_profile_ids = []
         for profile in matched_profiles:
             deleted_profile_ids.append(getattr(profile, "id", None))
+            db.query(LossRunVersion).filter_by(profile_id=profile.id, organization_id=profile.organization_id).delete()
             db.delete(profile)
         if matched_profiles:
             db.commit()
@@ -1911,6 +1913,7 @@ def delete_account_profile_by_id(
             print("LOSSQ_PROFILE_DELETE_POLICY_LIST_PARSE_WARNING:", str(policy_exc)[:500])
 
         # Delete the profile first so it cannot reappear in Saved Profiles after refresh.
+        db.query(LossRunVersion).filter_by(profile_id=profile.id, organization_id=profile.organization_id).delete()
         db.delete(profile)
         db.commit()
 

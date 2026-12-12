@@ -18,7 +18,7 @@ from app.auth_utils import get_current_user
 from app.database import Base
 from app.models.claim import Claim
 from app.models.organization import Organization
-from app.routes import account_profile, upload
+from app.routes import account_profile, loss_intelligence, upload
 from app.services.document_intelligence.claim_table_parser import extract_claim_number
 from app.services.reconciled_pdf import StructuredPDFError, parse_reconciled_pdf
 from app.services.single_policy_pdf import parse_single_policy_layout
@@ -119,14 +119,17 @@ class PDFPolicyAssignmentUploadTests(unittest.TestCase):
         app = FastAPI()
         app.include_router(upload.router)
         app.include_router(account_profile.router)
+        app.include_router(loss_intelligence.router)
 
         def test_db():
             with self.session() as db:
                 yield db
 
         app.dependency_overrides[upload.get_db] = test_db
+        app.dependency_overrides[loss_intelligence.get_db] = test_db
+        self.organization_id = 1
         app.dependency_overrides[get_current_user] = lambda: {
-            "user_id": 1, "organization_id": 1, "role": "owner", "email": "owner@example.com",
+            "user_id": 1, "organization_id": self.organization_id, "role": "owner", "email": "owner@example.com",
         }
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
@@ -166,6 +169,36 @@ class PDFPolicyAssignmentUploadTests(unittest.TestCase):
             reload = self.client.get("/account-profile/policy/POLICY-5550")
             self.assertEqual(reload.status_code, 200, reload.text)
             self.assertEqual(reload.json()["vehicle_count"], "10")
+
+    def test_revised_upload_can_be_compared_to_original_within_its_organization(self):
+        for filename, table in [
+            ("prior.pdf", TABLE),
+            ("current.pdf", TABLE.replace("$42.25", "$52.25")),
+        ]:
+            response = self.client.post("/upload/loss-run", files={
+                "file": (filename, make_pdf(PROFILE + table), "application/pdf"),
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+
+        profile_id = response.json()["account_profile_id"]
+        base = f"/loss-intelligence/accounts/{profile_id}"
+        response = self.client.get(f"{base}/loss-run-versions")
+        self.assertEqual(response.status_code, 200, response.text)
+        current, prior = response.json()
+        self.assertEqual((current["label"], prior["label"]), ("current.pdf", "prior.pdf"))
+        params = {"current_id": current["id"], "prior_id": prior["id"]}
+        response = self.client.get(f"{base}/loss-run-comparison", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        comparison = response.json()
+        self.assertEqual(comparison["currency"], "CAD")
+        self.assertEqual(comparison["deltas"]["total_incurred"], 10)
+        self.assertEqual(comparison["changed_claims"][0]["changes"]["paid_amount"], {
+            "before": 42.25, "after": 52.25,
+        })
+
+        self.organization_id = 2
+        self.assertEqual(self.client.get(f"{base}/loss-run-versions").status_code, 404)
+        self.assertEqual(self.client.get(f"{base}/loss-run-comparison", params=params).status_code, 404)
 
     def test_ambiguous_policy_change_does_not_save_claims(self):
         text = TWO_POLICY_ROWS.replace(
