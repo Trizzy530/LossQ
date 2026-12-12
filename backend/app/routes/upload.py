@@ -26715,7 +26715,9 @@ def _save_reconciled_structured_pdf(
   existing_by_key = {}
   for row in existing:
     key = (str(row.claim_number or "").strip().upper(), str(row.policy_number or "").strip().upper())
-    if key not in incoming or key in existing_by_key or getattr(row, "is_deleted", False):
+    if key not in incoming:
+      continue  # A missing row in this report does not remove the saved claim.
+    if key in existing_by_key or getattr(row, "is_deleted", False):
       raise HTTPException(status_code=409, detail="Existing claim history differs from the verified loss run. Review or remove the incorrect test account before re-uploading.")
     existing_by_key[key] = row
 

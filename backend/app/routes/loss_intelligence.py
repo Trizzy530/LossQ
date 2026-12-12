@@ -18,6 +18,7 @@ from app.models.loss_run_version import LossRunVersion
 from app.models.underwriting_rule_set import UnderwritingRuleSet
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
+from app.services.loss_run_versions import compare_loss_run_versions
 from app.services.underwriting_intelligence import (
     DEFAULT_RULES,
     claim_metrics,
@@ -338,8 +339,4 @@ def loss_run_comparison(
     current, prior = by_id[current_id], by_id[prior_id]
     if not current.currency or current.currency != prior.currency:
         raise HTTPException(status_code=422, detail="Comparison requires the same recorded currency in both uploads.")
-    current_policies = {row["policy_number"].upper() for row in current.claims}
-    prior_policies = {row["policy_number"].upper() for row in prior.claims}
-    if current_policies != prior_policies:
-        raise HTTPException(status_code=422, detail="The uploads show claims under different policy sets. Check their scope before comparing.")
-    return {"currency": current.currency, **compare_renewal_claims(current.claims, prior.claims)}
+    return compare_loss_run_versions(current, prior)

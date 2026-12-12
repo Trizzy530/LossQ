@@ -178,6 +178,8 @@ def evaluate_underwriting_rules(
 def compare_renewal_claims(
     current_claims: Iterable[Mapping[str, Any]],
     prior_claims: Iterable[Mapping[str, Any]],
+    *,
+    extra_text_fields: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     current_rows = [dict(row) for row in current_claims]
     prior_rows = [dict(row) for row in prior_claims]
@@ -187,14 +189,18 @@ def compare_renewal_claims(
     new_keys = sorted(current_map.keys() - prior_map.keys())
     removed_keys = sorted(prior_map.keys() - current_map.keys())
     changed_claims = []
-    tracked_fields = ("status", "paid_amount", "reserve_amount", "total_incurred")
+    tracked_fields = ("status", "paid_amount", "reserve_amount", "total_incurred", *extra_text_fields)
+    text_fields = {"status", *extra_text_fields}
     for key in sorted(current_map.keys() & prior_map.keys()):
         current = current_map[key]
         prior = prior_map[key]
         changes = {}
         for field in tracked_fields:
-            before = money(prior.get(field)) if field != "status" else clean(prior.get(field))
-            after = money(current.get(field)) if field != "status" else clean(current.get(field))
+            if field in extra_text_fields and (field not in prior or field not in current):
+                continue
+            normalize = clean if field in text_fields else money
+            before = normalize(prior.get(field))
+            after = normalize(current.get(field))
             if before != after:
                 changes[field] = {"before": before, "after": after}
         if changes:

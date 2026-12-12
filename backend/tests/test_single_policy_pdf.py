@@ -200,6 +200,34 @@ class PDFPolicyAssignmentUploadTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{base}/loss-run-versions").status_code, 404)
         self.assertEqual(self.client.get(f"{base}/loss-run-comparison", params=params).status_code, 404)
 
+    def test_same_pdf_filename_flags_coverage_changes_and_keeps_omitted_claims(self):
+        revised_profile = PROFILE.replace("Property", "General Liability")
+        revised_rows = TWO_POLICY_ROWS.replace("ZY-76543", "ZY-76549")
+        for content in (PROFILE + TABLE, revised_profile + revised_rows):
+            response = self.client.post("/upload/loss-run", files={
+                "file": ("warehouse-loss-run.pdf", make_pdf(content), "application/pdf"),
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+
+        base = f"/loss-intelligence/accounts/{response.json()['account_profile_id']}"
+        versions = self.client.get(f"{base}/loss-run-versions").json()
+        current, prior = versions
+        response = self.client.get(f"{base}/loss-run-comparison", params={
+            "current_id": current["id"], "prior_id": prior["id"],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        comparison = response.json()
+        self.assertTrue(comparison["policy_scope_changed"])
+        self.assertIsNone(comparison["deltas"])
+        self.assertEqual(comparison["current_only_policies"], ["POLICY-7770"])
+        self.assertEqual(comparison["policy_changes"][0]["before"][0]["coverage"], "Property")
+        self.assertEqual(comparison["policy_changes"][0]["after"][0]["coverage"], "General Liability")
+        self.assertEqual([row["claim_number"] for row in comparison["removed_claims"]], ["ZY-76543"])
+        self.assertEqual({row["claim_number"] for row in comparison["new_claims"]}, {"ZY-76549", "ZY-76544"})
+        with self.session() as db:
+            original = db.query(Claim).filter_by(claim_number="ZY-76543").one()
+            self.assertFalse(original.is_deleted)
+
     def test_ambiguous_policy_change_does_not_save_claims(self):
         text = TWO_POLICY_ROWS.replace(
             "Claim Number: ZY-76544 | Policy Number: POLICY-7770 | Status: Open",
