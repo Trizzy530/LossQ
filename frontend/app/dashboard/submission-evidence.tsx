@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 
 type Evidence = {
@@ -27,7 +28,12 @@ const number = new Intl.NumberFormat("en", {
   maximumFractionDigits: 2,
 });
 
-export default function SubmissionEvidence({ evidence }: { evidence: Evidence }) {
+export default function SubmissionEvidence({ evidence, insured, carrier, policy }: {
+  evidence: Evidence;
+  insured: string;
+  carrier: string;
+  policy: string;
+}) {
   const [maxAge, setMaxAge] = useState("90");
   const age = evidence.valuation_age_days;
   const threshold = Number(maxAge);
@@ -38,9 +44,30 @@ export default function SubmissionEvidence({ evidence }: { evidence: Evidence })
       ? `${evidence.valuation_date} · Future date. Confirm with the carrier.`
       : `${evidence.valuation_date} · ${age} days old${thresholdValid && age > threshold ? " · Request an updated loss run." : ""}`;
 
+  const needsValuation = age === null || !evidence.valuation_date || age < 0 || (thresholdValid && age > threshold);
+  const requestNotes = [
+    ...(needsValuation ? [`Confirm the loss run valuation date and provide a current report. Recorded valuation date: ${evidence.valuation_date || "unavailable"}.`] : []),
+    ...(evidence.policy_periods.length === 0 ? ["Confirm which policy periods need loss runs."] : []),
+    ...evidence.policy_periods.filter((term) => !term.valid).map((term) =>
+      `Confirm effective and expiration dates for ${term.policy_number || term.line || "the policy"}.`),
+    ...evidence.policy_schedule_gaps.map((gap) =>
+      `Confirm ${gap.line} coverage from ${gap.start} until ${gap.end} and provide any missing loss history.`),
+  ];
+
   return (
     <div className="mb-8 rounded-3xl border border-white/10 bg-slate-950/60 p-5">
       <h3 className="text-xl font-semibold">What’s missing before submission?</h3>
+      {requestNotes.length > 0 && (
+        <Link href="/loss-run-requests?source=submission" className="mt-2 inline-block text-sm text-blue-200 underline"
+          onClick={() => sessionStorage.setItem("lossq_submission_request_draft", JSON.stringify({
+            insured_name: insured,
+            carrier_name: carrier,
+            policy_number: policy,
+            notes: requestNotes.join("\n").slice(0, 4000),
+          }))}>
+          Draft a loss run request
+        </Link>
+      )}
       <div className="mt-4">
         <h4 className="font-medium text-blue-200">Account valuation date</h4>
         <p className="text-slate-300">{valuationStatus}</p>

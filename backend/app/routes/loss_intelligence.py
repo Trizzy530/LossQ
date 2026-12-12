@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.models.account_profile import AccountProfile
 from app.models.claim import Claim
+from app.models.loss_run_version import LossRunVersion
 from app.models.underwriting_rule_set import UnderwritingRuleSet
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
@@ -300,3 +301,45 @@ def export_loss_intelligence(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+def _account_versions(db: Session, organization_id: int, profile_id: int):
+    profile = db.query(AccountProfile.id).filter_by(id=profile_id, organization_id=organization_id).first()
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Account profile not found.")
+    return db.query(LossRunVersion).filter_by(profile_id=profile_id, organization_id=organization_id)
+
+
+@router.get("/accounts/{profile_id}/loss-run-versions")
+def loss_run_versions(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_permission("read")),
+):
+    versions = _account_versions(db, current_user["organization_id"], profile_id)
+    fields = (LossRunVersion.id, LossRunVersion.label, LossRunVersion.valuation_date, LossRunVersion.uploaded_at)
+    return [row._asdict() for row in versions.with_entities(*fields).order_by(LossRunVersion.id.desc()).limit(50)]
+
+
+@router.get("/accounts/{profile_id}/loss-run-comparison")
+def loss_run_comparison(
+    profile_id: int,
+    current_id: int,
+    prior_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_permission("read")),
+):
+    versions = _account_versions(db, current_user["organization_id"], profile_id)
+    by_id = {row.id: row for row in versions.filter(LossRunVersion.id.in_([current_id, prior_id]))}
+    if current_id == prior_id:
+        raise HTTPException(status_code=422, detail="Select two different uploads.")
+    if current_id not in by_id or prior_id not in by_id:
+        raise HTTPException(status_code=404, detail="Loss run version not found.")
+    current, prior = by_id[current_id], by_id[prior_id]
+    if not current.currency or current.currency != prior.currency:
+        raise HTTPException(status_code=422, detail="Comparison requires the same recorded currency in both uploads.")
+    current_policies = {row["policy_number"].upper() for row in current.claims}
+    prior_policies = {row["policy_number"].upper() for row in prior.claims}
+    if current_policies != prior_policies:
+        raise HTTPException(status_code=422, detail="The uploads show claims under different policy sets. Check their scope before comparing.")
+    return {"currency": current.currency, **compare_renewal_claims(current.claims, prior.claims)}

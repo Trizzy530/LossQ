@@ -64,6 +64,7 @@ export default function LossRunRequestsPage() {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [attentionOnly, setAttentionOnly] = useState(false);
+  const [fromSubmission, setFromSubmission] = useState(false);
   const [form, setForm] = useState({
     insured_name: "",
     carrier_name: "",
@@ -120,11 +121,12 @@ export default function LossRunRequestsPage() {
         method: "POST",
         body: JSON.stringify({
           ...form,
-          status: form.authorization_received ? "requested" : "authorization_needed",
+          status: fromSubmission ? "draft" : form.authorization_received ? "requested" : "authorization_needed",
           next_follow_up_at: form.next_follow_up_at ? new Date(form.next_follow_up_at).toISOString() : null,
         }),
       });
       setForm({ insured_name: "", carrier_name: "", policy_number: "", contact_name: "", contact_email: "", authorization_received: false, next_follow_up_at: "", notes: "" });
+      setFromSubmission(false);
       setMessage("Request added to the organization pipeline.");
       await loadRequests();
     } catch (error: unknown) {
@@ -151,7 +153,28 @@ export default function LossRunRequestsPage() {
     }
   }
 
-  useEffect(() => { void loadRequests(); }, []);
+  useEffect(() => {
+    void loadRequests();
+    if (new URLSearchParams(window.location.search).get("source") !== "submission" || !authToken()) return;
+    const key = "lossq_submission_request_draft";
+    const stored = sessionStorage.getItem(key);
+    if (!stored) return;
+    sessionStorage.removeItem(key);
+    try {
+      const draft = JSON.parse(stored);
+      const text = (value: unknown) => typeof value === "string" ? value : "";
+      setForm((previous) => ({
+        ...previous,
+        insured_name: text(draft.insured_name),
+        carrier_name: text(draft.carrier_name),
+        policy_number: text(draft.policy_number),
+        notes: text(draft.notes),
+      }));
+      setFromSubmission(true);
+    } catch {
+      setMessage("Could not load the submission details. You can still enter a request manually.");
+    }
+  }, []);
 
   return (
     <main className="min-h-screen bg-[#020617] px-4 py-8 text-white sm:px-6">
@@ -178,6 +201,7 @@ export default function LossRunRequestsPage() {
           <form onSubmit={createRequest} className="h-fit rounded-3xl border border-white/10 bg-slate-900/80 p-6 shadow-2xl">
             <h2 className="text-2xl font-black">Start a request</h2>
             <p className="mt-2 text-sm text-slate-400">Authorization is required before LossQ marks outreach as sent.</p>
+            {fromSubmission && <p className="mt-3 text-sm text-blue-200">Review the account and checklist notes before saving this draft.</p>}
             <div className="mt-6 space-y-4">
               <Field label="Insured name" required value={form.insured_name} onChange={(value) => setForm({ ...form, insured_name: value })} />
               <Field label="Carrier" required value={form.carrier_name} onChange={(value) => setForm({ ...form, carrier_name: value })} />
@@ -191,7 +215,7 @@ export default function LossRunRequestsPage() {
               </label>
               <label className="block text-sm text-slate-300">Notes<textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} className="mt-2 min-h-24 w-full rounded-xl border border-white/10 bg-slate-950 px-4 py-3 text-white" /></label>
             </div>
-            <button disabled={saving} className="mt-5 w-full rounded-xl bg-cyan-400 px-5 py-3 font-black text-slate-950 hover:bg-cyan-300 disabled:opacity-50">{saving ? "Adding..." : form.authorization_received ? "Add as requested" : "Add for authorization"}</button>
+            <button disabled={saving} className="mt-5 w-full rounded-xl bg-cyan-400 px-5 py-3 font-black text-slate-950 hover:bg-cyan-300 disabled:opacity-50">{saving ? "Adding..." : fromSubmission ? "Save draft" : form.authorization_received ? "Add as requested" : "Add for authorization"}</button>
           </form>
 
           <section>
