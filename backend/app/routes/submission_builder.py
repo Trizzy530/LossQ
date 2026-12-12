@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.plan_limits import require_package_access
+from app.services.submission_evidence import build_submission_evidence
 from app.routes.summary import (
     build_underwriting_intelligence,
     get_claims_for_account,
@@ -597,6 +598,7 @@ def submission_builder(
 ):
     claims, policy_numbers_used, profile_data = get_claims_for_account(db, current_user, policy_number)
     quality = data_quality(claims, policy_numbers_used, profile_data)
+    evidence = build_submission_evidence(profile_data, claims)
 
     if not quality["is_credible"]:
         return {
@@ -606,6 +608,7 @@ def submission_builder(
             "account_profile": profile_data,
             "is_credible": False,
             "data_quality": quality,
+            "submission_evidence": evidence,
             "submission_readiness_score": 0,
             "submission_readiness_level": "Not Ready",
             "underwriter_narrative": "INSUFFICIENT DATA: Do not send to underwriters until claims and policy schedule are validated.",
@@ -775,6 +778,7 @@ def submission_builder(
         "account_snapshot": account_snapshot,
         "is_credible": True,
         "data_quality": quality,
+        "submission_evidence": evidence,
 
         "submission_readiness_score": readiness_score,
         "submission_readiness_level": readiness,
