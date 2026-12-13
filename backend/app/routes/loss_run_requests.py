@@ -11,7 +11,8 @@ from app.database import SessionLocal
 from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
-from app.services.loss_run_requests import REQUEST_STATUSES, needs_attention, validate_transition
+from app.services.loss_run_notifications import enqueue_request_alert
+from app.services.loss_run_requests import REQUEST_STATUSES, attention_reason, validate_transition
 
 
 router = APIRouter(prefix="/loss-run-requests", tags=["Loss Run Requests"])
@@ -53,6 +54,10 @@ def _clean(value: Any) -> str | None:
 
 
 def _serialize(row: LossRunRequest, now: datetime | None = None) -> dict[str, Any]:
+    reason = attention_reason(row.status, row.next_follow_up_at, now=now)
+    follow_up = row.next_follow_up_at
+    if follow_up is not None and follow_up.tzinfo is None:
+        follow_up = follow_up.replace(tzinfo=timezone.utc)
     return {
         "id": row.id,
         "insured_name": row.insured_name,
@@ -63,24 +68,25 @@ def _serialize(row: LossRunRequest, now: datetime | None = None) -> dict[str, An
         "status": row.status,
         "authorization_received": bool(row.authorization_received),
         "requested_at": row.requested_at,
-        "next_follow_up_at": row.next_follow_up_at,
+        "next_follow_up_at": follow_up,
         "received_at": row.received_at,
         "notes": row.notes,
-        "needs_attention": needs_attention(row.status, row.next_follow_up_at, now=now),
+        "needs_attention": reason is not None,
+        "attention_reason": reason,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
 
 
-def _get_request(db: Session, organization_id: int, request_id: int) -> LossRunRequest:
-    row = (
+def _get_request(db: Session, organization_id: int, request_id: int, *, lock: bool = False) -> LossRunRequest:
+    query = (
         db.query(LossRunRequest)
         .filter(
             LossRunRequest.id == request_id,
             LossRunRequest.organization_id == organization_id,
         )
-        .first()
     )
+    row = (query.with_for_update() if lock else query).first()
     if row is None:
         raise HTTPException(status_code=404, detail="Loss-run request not found.")
     return row
@@ -95,18 +101,18 @@ def _add_event(
     from_status: str | None = None,
     to_status: str | None = None,
     note: str | None = None,
-) -> None:
-    db.add(
-        LossRunRequestEvent(
-            organization_id=row.organization_id,
-            request_id=row.id,
-            event_type=event_type,
-            from_status=from_status,
-            to_status=to_status,
-            note=_clean(note),
-            created_by_user_id=user_id,
-        )
+) -> LossRunRequestEvent:
+    event = LossRunRequestEvent(
+        organization_id=row.organization_id,
+        request_id=row.id,
+        event_type=event_type,
+        from_status=from_status,
+        to_status=to_status,
+        note=_clean(note),
+        created_by_user_id=user_id,
     )
+    db.add(event)
+    return event
 
 
 @router.get("")
@@ -126,13 +132,12 @@ def list_requests(
     rows = query.order_by(LossRunRequest.updated_at.desc(), LossRunRequest.id.desc()).all()
     now = datetime.now(timezone.utc)
     items = [_serialize(row, now=now) for row in rows]
-    if attention_only:
-        items = [item for item in items if item["needs_attention"]]
+    attention_items = [item for item in items if item["needs_attention"]]
     return {
-        "items": items,
+        "items": attention_items if attention_only else items,
         "counts": {
             "total": len(rows),
-            "attention": sum(1 for row in rows if needs_attention(row.status, row.next_follow_up_at, now=now)),
+            "attention": len(attention_items),
             "received": sum(1 for row in rows if row.status in {"received", "processing"}),
             "completed": sum(1 for row in rows if row.status == "completed"),
         },
@@ -167,7 +172,8 @@ def create_request(
     )
     db.add(row)
     db.flush()
-    _add_event(db, row=row, user_id=current_user.get("user_id"), event_type="created", to_status=row.status)
+    event = _add_event(db, row=row, user_id=current_user.get("user_id"), event_type="created", to_status=row.status)
+    enqueue_request_alert(db, row, event)
     db.commit()
     db.refresh(row)
     record_audit_event(
@@ -188,7 +194,7 @@ def update_request(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_permission("edit")),
 ):
-    row = _get_request(db, current_user["organization_id"], request_id)
+    row = _get_request(db, current_user["organization_id"], request_id, lock=True)
     original_status = row.status
     target_status = payload.status or row.status
     try:
@@ -214,7 +220,7 @@ def update_request(
         row.received_at = datetime.now(timezone.utc)
 
     event_type = "status_changed" if target_status != original_status else "updated"
-    _add_event(
+    event = _add_event(
         db,
         row=row,
         user_id=current_user.get("user_id"),
@@ -223,6 +229,7 @@ def update_request(
         to_status=target_status,
         note=payload.event_note,
     )
+    enqueue_request_alert(db, row, event, original_status)
     db.commit()
     db.refresh(row)
     record_audit_event(

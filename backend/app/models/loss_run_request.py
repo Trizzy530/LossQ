@@ -43,3 +43,20 @@ class LossRunRequestEvent(Base):
     note = Column(Text, nullable=True)
     created_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class LossRunNotification(Base):
+    __tablename__ = "loss_run_notifications"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String, unique=True, nullable=False)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    request_id = Column(Integer, ForeignKey("loss_run_requests.id"), nullable=True)
+    reason = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    next_attempt_at = Column(DateTime(timezone=True), index=True, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    status = Column(String, default="pending", nullable=False)
+    recipient = Column(String, nullable=True)
+    provider_id = Column(String, nullable=True)
