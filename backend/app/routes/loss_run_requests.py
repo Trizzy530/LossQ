@@ -11,7 +11,7 @@ from app.database import SessionLocal
 from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
-from app.services.loss_run_requests import REQUEST_STATUSES, needs_attention, validate_transition
+from app.services.loss_run_requests import REQUEST_STATUSES, attention_reason, validate_transition
 
 
 router = APIRouter(prefix="/loss-run-requests", tags=["Loss Run Requests"])
@@ -53,6 +53,10 @@ def _clean(value: Any) -> str | None:
 
 
 def _serialize(row: LossRunRequest, now: datetime | None = None) -> dict[str, Any]:
+    reason = attention_reason(row.status, row.next_follow_up_at, now=now)
+    follow_up = row.next_follow_up_at
+    if follow_up is not None and follow_up.tzinfo is None:
+        follow_up = follow_up.replace(tzinfo=timezone.utc)
     return {
         "id": row.id,
         "insured_name": row.insured_name,
@@ -63,10 +67,11 @@ def _serialize(row: LossRunRequest, now: datetime | None = None) -> dict[str, An
         "status": row.status,
         "authorization_received": bool(row.authorization_received),
         "requested_at": row.requested_at,
-        "next_follow_up_at": row.next_follow_up_at,
+        "next_follow_up_at": follow_up,
         "received_at": row.received_at,
         "notes": row.notes,
-        "needs_attention": needs_attention(row.status, row.next_follow_up_at, now=now),
+        "needs_attention": reason is not None,
+        "attention_reason": reason,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
@@ -126,13 +131,12 @@ def list_requests(
     rows = query.order_by(LossRunRequest.updated_at.desc(), LossRunRequest.id.desc()).all()
     now = datetime.now(timezone.utc)
     items = [_serialize(row, now=now) for row in rows]
-    if attention_only:
-        items = [item for item in items if item["needs_attention"]]
+    attention_items = [item for item in items if item["needs_attention"]]
     return {
-        "items": items,
+        "items": attention_items if attention_only else items,
         "counts": {
             "total": len(rows),
-            "attention": sum(1 for row in rows if needs_attention(row.status, row.next_follow_up_at, now=now)),
+            "attention": len(attention_items),
             "received": sum(1 for row in rows if row.status in {"received", "processing"}),
             "completed": sum(1 for row in rows if row.status == "completed"),
         },

@@ -17,6 +17,7 @@ type RequestItem = {
   next_follow_up_at?: string;
   notes?: string;
   needs_attention: boolean;
+  attention_reason?: string | null;
   updated_at: string;
 };
 
@@ -29,6 +30,13 @@ const STATUS_LABELS: Record<string, string> = {
   processing: "Processing",
   completed: "Completed",
   cancelled: "Cancelled",
+};
+
+const ATTENTION_ACTIONS: Record<string, string> = {
+  authorization_needed: "Confirm authorization before requesting the loss run.",
+  carrier_follow_up: "Check with the carrier for the outstanding report.",
+  ready_for_review: "Review the received report and confirm which policy periods it covers.",
+  review_follow_up: "Check what is still needed to finish reviewing this report.",
 };
 
 function authToken() {
@@ -77,14 +85,18 @@ export default function LossRunRequestsPage() {
   });
 
   const visibleItems = useMemo(
-    () => (attentionOnly ? items.filter((item) => item.needs_attention) : items),
+    () => {
+      const actionable = items.filter((item) => item.needs_attention);
+      return attentionOnly ? actionable : [...actionable, ...items.filter((item) => !item.needs_attention)];
+    },
     [attentionOnly, items],
   );
 
   async function apiFetch(path: string, init?: RequestInit) {
     const token = authToken();
     if (!token) {
-      router.push("/login?fresh=1&next=/loss-run-requests");
+      const next = window.location.pathname + window.location.search + window.location.hash;
+      router.push(`/login?fresh=1&next=${encodeURIComponent(next)}`);
       throw new Error("Sign in required.");
     }
     const response = await fetch(`${API}${path}`, {
@@ -176,6 +188,13 @@ export default function LossRunRequestsPage() {
     }
   }, []);
 
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (!loading && /^#request-\d+$/.test(hash)) {
+      document.getElementById(hash.slice(1))?.scrollIntoView({ block: "start" });
+    }
+  }, [loading]);
+
   return (
     <main className="min-h-screen bg-[#020617] px-4 py-8 text-white sm:px-6">
       <div className="mx-auto max-w-7xl">
@@ -223,7 +242,7 @@ export default function LossRunRequestsPage() {
               <div><h2 className="text-2xl font-black">Organization queue</h2><p className="text-sm text-slate-400">Every status change is retained in the audit timeline.</p></div>
               <label className="flex items-center gap-2 text-sm font-bold text-slate-300"><input type="checkbox" checked={attentionOnly} onChange={(event) => setAttentionOnly(event.target.checked)} />Attention only</label>
             </div>
-            {loading ? <div className="rounded-3xl border border-white/10 p-10 text-center text-slate-400">Loading request pipeline...</div> : visibleItems.length === 0 ? <div className="rounded-3xl border border-dashed border-white/15 p-10 text-center text-slate-400">No matching requests. Add the first account to start the pipeline.</div> : <div className="space-y-4">{visibleItems.map((item) => <RequestCard key={item.id} item={item} onMove={moveRequest} />)}</div>}
+            {loading ? <div className="rounded-3xl border border-white/10 p-10 text-center text-slate-400">Loading request pipeline...</div> : visibleItems.length === 0 ? <div className="rounded-3xl border border-dashed border-white/15 p-10 text-center text-slate-400">{attentionOnly ? "No requests need attention." : "No requests yet. Start a request to add it to the pipeline."}</div> : <div className="space-y-4">{visibleItems.map((item) => <RequestCard key={item.id} item={item} onMove={moveRequest} />)}</div>}
           </section>
         </div>
       </div>
@@ -240,11 +259,13 @@ function Field({ label, value, onChange, required = false, type = "text" }: { la
 }
 
 function RequestCard({ item, onMove }: { item: RequestItem; onMove: (item: RequestItem, status: string) => void }) {
-  return <article className={`rounded-3xl border p-5 ${item.needs_attention ? "border-amber-400/40 bg-amber-500/5" : "border-white/10 bg-slate-900/70"}`}>
+  const action = ATTENTION_ACTIONS[item.attention_reason || ""];
+  return <article id={`request-${item.id}`} className={`scroll-mt-6 rounded-3xl border p-5 ${item.needs_attention ? "border-amber-400/40 bg-amber-500/5" : "border-white/10 bg-slate-900/70"}`}>
     <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
       <div>
-        <div className="flex flex-wrap items-center gap-2"><h3 className="text-xl font-black">{item.insured_name}</h3>{item.needs_attention && <span className="rounded-full bg-amber-400 px-3 py-1 text-xs font-black text-slate-950">ACTION DUE</span>}</div>
+        <div className="flex flex-wrap items-center gap-2"><h3 className="text-xl font-black"><a className="hover:underline" href={`#request-${item.id}`}>{item.insured_name}</a></h3>{item.needs_attention && <span className="rounded-full bg-amber-400 px-3 py-1 text-xs font-black text-slate-950">ACTION DUE</span>}</div>
         <p className="mt-1 text-slate-300">{item.carrier_name}{item.policy_number ? ` · ${item.policy_number}` : ""}</p>
+        {action && <p className="mt-2 text-sm font-medium text-amber-200">{action}</p>}
         <p className="mt-2 text-sm text-slate-400">Follow-up: {formatDate(item.next_follow_up_at)}</p>
         {(item.contact_name || item.contact_email) && <p className="mt-1 text-sm text-slate-400">Contact: {[item.contact_name, item.contact_email].filter(Boolean).join(" · ")}</p>}
       </div>

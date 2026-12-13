@@ -93,14 +93,24 @@ class LossRunRequestRouteTests(unittest.TestCase):
         self.assertEqual(len(listed.json()["items"]), 1)
         self.assertEqual(listed.json()["items"][0]["insured_name"], "Acme Logistics")
         self.assertTrue(listed.json()["items"][0]["needs_attention"])
+        self.assertEqual(listed.json()["items"][0]["attention_reason"], "carrier_follow_up")
 
         received = self.client.patch(f"/loss-run-requests/{request_id}", json={"status": "received"})
         self.assertEqual(received.status_code, 200)
         self.assertIsNotNone(received.json()["received_at"])
+        self.assertEqual(received.json()["attention_reason"], "ready_for_review")
+        attention = self.client.get("/loss-run-requests?attention_only=true").json()
+        self.assertEqual([item["id"] for item in attention["items"]], [request_id])
+        self.assertEqual(attention["counts"]["attention"], 1)
+
+        closed = self.client.patch(f"/loss-run-requests/{request_id}", json={"status": "completed"})
+        self.assertIsNone(closed.json()["attention_reason"])
+        self.assertEqual(self.client.get("/loss-run-requests?attention_only=true").json()["items"], [])
+
 
         events = self.client.get(f"/loss-run-requests/{request_id}/events")
         self.assertEqual(events.status_code, 200)
-        self.assertEqual([event["event_type"] for event in events.json()["items"]], ["status_changed", "created"])
+        self.assertEqual([event["event_type"] for event in events.json()["items"]], ["status_changed", "status_changed", "created"])
 
     def test_authorization_and_transition_guards(self):
         blocked = self.client.post("/loss-run-requests", json={
