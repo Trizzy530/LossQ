@@ -11,6 +11,7 @@ from app.database import SessionLocal
 from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
+from app.services.loss_run_notifications import enqueue_request_alert
 from app.services.loss_run_requests import REQUEST_STATUSES, attention_reason, validate_transition
 
 
@@ -77,15 +78,15 @@ def _serialize(row: LossRunRequest, now: datetime | None = None) -> dict[str, An
     }
 
 
-def _get_request(db: Session, organization_id: int, request_id: int) -> LossRunRequest:
-    row = (
+def _get_request(db: Session, organization_id: int, request_id: int, *, lock: bool = False) -> LossRunRequest:
+    query = (
         db.query(LossRunRequest)
         .filter(
             LossRunRequest.id == request_id,
             LossRunRequest.organization_id == organization_id,
         )
-        .first()
     )
+    row = (query.with_for_update() if lock else query).first()
     if row is None:
         raise HTTPException(status_code=404, detail="Loss-run request not found.")
     return row
@@ -100,18 +101,18 @@ def _add_event(
     from_status: str | None = None,
     to_status: str | None = None,
     note: str | None = None,
-) -> None:
-    db.add(
-        LossRunRequestEvent(
-            organization_id=row.organization_id,
-            request_id=row.id,
-            event_type=event_type,
-            from_status=from_status,
-            to_status=to_status,
-            note=_clean(note),
-            created_by_user_id=user_id,
-        )
+) -> LossRunRequestEvent:
+    event = LossRunRequestEvent(
+        organization_id=row.organization_id,
+        request_id=row.id,
+        event_type=event_type,
+        from_status=from_status,
+        to_status=to_status,
+        note=_clean(note),
+        created_by_user_id=user_id,
     )
+    db.add(event)
+    return event
 
 
 @router.get("")
@@ -171,7 +172,8 @@ def create_request(
     )
     db.add(row)
     db.flush()
-    _add_event(db, row=row, user_id=current_user.get("user_id"), event_type="created", to_status=row.status)
+    event = _add_event(db, row=row, user_id=current_user.get("user_id"), event_type="created", to_status=row.status)
+    enqueue_request_alert(db, row, event)
     db.commit()
     db.refresh(row)
     record_audit_event(
@@ -192,7 +194,7 @@ def update_request(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_permission("edit")),
 ):
-    row = _get_request(db, current_user["organization_id"], request_id)
+    row = _get_request(db, current_user["organization_id"], request_id, lock=True)
     original_status = row.status
     target_status = payload.status or row.status
     try:
@@ -218,7 +220,7 @@ def update_request(
         row.received_at = datetime.now(timezone.utc)
 
     event_type = "status_changed" if target_status != original_status else "updated"
-    _add_event(
+    event = _add_event(
         db,
         row=row,
         user_id=current_user.get("user_id"),
@@ -227,6 +229,7 @@ def update_request(
         to_status=target_status,
         note=payload.event_note,
     )
+    enqueue_request_alert(db, row, event, original_status)
     db.commit()
     db.refresh(row)
     record_audit_event(

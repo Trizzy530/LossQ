@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import Mock
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("SECRET_KEY", "test-only-lossq-secret")
@@ -14,10 +15,12 @@ from sqlalchemy.pool import StaticPool
 
 from app.auth_utils import get_current_user
 from app.database import Base
-from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
+from app.models.loss_run_request import LossRunNotification, LossRunRequest, LossRunRequestEvent
 from app.models.organization import Organization
+from app.models.user import User
 from app.routes import loss_run_requests
 from app.services.loss_run_requests import needs_attention, validate_transition
+from app.services.loss_run_notifications import deliver_notifications, enqueue_daily_digests
 
 
 class LossRunRequestServiceTests(unittest.TestCase):
@@ -44,6 +47,10 @@ class LossRunRequestRouteTests(unittest.TestCase):
         db = cls.Session()
         db.add_all([Organization(id=1, name="Test Brokerage"), Organization(id=2, name="Other Brokerage")])
         db.add(LossRunRequest(organization_id=2, insured_name="Private Account", carrier_name="Other Carrier"))
+        db.add_all([
+            User(id=10, organization_id=1, email="owner@example.com", password_hash="test", is_email_verified=True),
+            User(id=20, organization_id=2, email="other@example.com", password_hash="test", is_email_verified=True),
+        ])
         db.commit()
         db.close()
 
@@ -66,6 +73,7 @@ class LossRunRequestRouteTests(unittest.TestCase):
 
     def setUp(self):
         db = self.Session()
+        db.query(LossRunNotification).delete()
         db.query(LossRunRequestEvent).filter(LossRunRequestEvent.organization_id == 1).delete()
         db.query(LossRunRequest).filter(LossRunRequest.organization_id == 1).delete()
         db.commit()
@@ -111,6 +119,53 @@ class LossRunRequestRouteTests(unittest.TestCase):
         events = self.client.get(f"/loss-run-requests/{request_id}/events")
         self.assertEqual(events.status_code, 200)
         self.assertEqual([event["event_type"] for event in events.json()["items"]], ["status_changed", "status_changed", "created"])
+
+    def test_alerts_and_daily_digests_go_to_verified_request_owner_once(self):
+        now = datetime.now(timezone.utc)
+        received_id = self.client.post("/loss-run-requests", json={
+            "insured_name": "Private insured",
+            "carrier_name": "Test Mutual",
+            "contact_email": "carrier@example.com",
+            "authorization_received": True,
+            "status": "requested",
+        }).json()["id"]
+        self.assertEqual(self.client.patch(f"/loss-run-requests/{received_id}", json={"status": "received"}).status_code, 200)
+        self.client.patch(f"/loss-run-requests/{received_id}", json={"notes": "Private note"})
+        self.client.post("/loss-run-requests", json={
+            "insured_name": "Overdue insured", "carrier_name": "Test Mutual",
+            "authorization_received": True, "status": "requested",
+            "next_follow_up_at": (now - timedelta(hours=1)).isoformat(),
+        })
+        send = Mock(return_value="provider-message-id")
+        tick = datetime.now(timezone.utc) + timedelta(seconds=1)
+        local_time = tick.replace(hour=9)
+        with self.Session() as db:
+            for _ in range(2):
+                enqueue_daily_digests(db, tick, local_time, send_hour=8)
+                deliver_notifications(db, send, now=tick, frontend_url="https://lossq.com")
+        self.assertEqual(send.call_count, 2)
+        messages = {call.args[1]: call.args for call in send.call_args_list}
+        alert = messages["LossQ report ready for review"]
+        digest = messages["LossQ daily follow-up digest"]
+        for email, _, body, _ in (alert, digest):
+            self.assertEqual(email, "owner@example.com")
+            self.assertNotIn("Private", body)
+            self.assertNotIn("carrier@example.com", body)
+        self.assertIn(f"#request-{received_id}", alert[2])
+        self.assertIn("?attention=1", digest[2])
+
+    def test_finished_request_suppresses_queued_alert(self):
+        request_id = self.client.post("/loss-run-requests", json={
+            "insured_name": "Finished insured", "carrier_name": "Test Mutual",
+            "authorization_received": True, "status": "requested",
+        }).json()["id"]
+        for status in ("received", "completed"):
+            self.assertEqual(self.client.patch(f"/loss-run-requests/{request_id}", json={"status": status}).status_code, 200)
+        send = Mock()
+        with self.Session() as db:
+            deliver_notifications(db, send, now=datetime.now(timezone.utc), frontend_url="https://lossq.com")
+            self.assertEqual(db.query(LossRunNotification).one().status, "cancelled")
+        send.assert_not_called()
 
     def test_authorization_and_transition_guards(self):
         blocked = self.client.post("/loss-run-requests", json={

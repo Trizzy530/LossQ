@@ -167,7 +167,9 @@ export default function LossRunRequestsPage() {
 
   useEffect(() => {
     void loadRequests();
-    if (new URLSearchParams(window.location.search).get("source") !== "submission" || !authToken()) return;
+    const params = new URLSearchParams(window.location.search);
+    setAttentionOnly(params.get("attention") === "1");
+    if (params.get("source") !== "submission" || !authToken()) return;
     const key = "lossq_submission_request_draft";
     const stored = sessionStorage.getItem(key);
     if (!stored) return;
