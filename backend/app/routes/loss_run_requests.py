@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,7 @@ from app.database import SessionLocal
 from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
-from app.services.loss_run_notifications import enqueue_request_alert
+from app.services.loss_run_notifications import deliver_request_alert, enqueue_request_alert
 from app.services.loss_run_requests import REQUEST_STATUSES, attention_reason, validate_transition
 
 
@@ -149,6 +149,7 @@ def create_request(
     payload: RequestCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_permission("edit")),
+    background_tasks: BackgroundTasks = None,
 ):
     if payload.status not in REQUEST_STATUSES:
         raise HTTPException(status_code=422, detail="Unknown loss-run request status.")
@@ -173,8 +174,10 @@ def create_request(
     db.add(row)
     db.flush()
     event = _add_event(db, row=row, user_id=current_user.get("user_id"), event_type="created", to_status=row.status)
-    enqueue_request_alert(db, row, event)
+    alert_key = enqueue_request_alert(db, row, event)
     db.commit()
+    if alert_key and background_tasks is not None:
+        background_tasks.add_task(deliver_request_alert, alert_key)
     db.refresh(row)
     record_audit_event(
         db,
@@ -193,6 +196,7 @@ def update_request(
     payload: RequestUpdate = Body(...),
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_permission("edit")),
+    background_tasks: BackgroundTasks = None,
 ):
     row = _get_request(db, current_user["organization_id"], request_id, lock=True)
     original_status = row.status
@@ -229,8 +233,10 @@ def update_request(
         to_status=target_status,
         note=payload.event_note,
     )
-    enqueue_request_alert(db, row, event, original_status)
+    alert_key = enqueue_request_alert(db, row, event, original_status)
     db.commit()
+    if alert_key and background_tasks is not None:
+        background_tasks.add_task(deliver_request_alert, alert_key)
     db.refresh(row)
     record_audit_event(
         db,

@@ -32,11 +32,13 @@ def enqueue_request_alert(db, request, event, original_status=None):
         return
     now = datetime.now(timezone.utc)
     db.flush()
+    key = f"request-event-{event.id}"
     db.add(LossRunNotification(
-        key=f"request-event-{event.id}", organization_id=request.organization_id,
+        key=key, organization_id=request.organization_id,
         user_id=request.created_by_user_id, request_id=request.id, reason=reason,
         created_at=now, next_attempt_at=now,
     ))
+    return key
 
 
 def _owner_query(db, organization_id, user_id):
@@ -103,8 +105,10 @@ def _message(db, job, now, frontend_url):
     return subject, f"{text}\n\nOpen request: {frontend_url}/loss-run-requests#request-{job.request_id}"
 
 
-def deliver_notifications(db, send, *, now, frontend_url, limit=25):
+def deliver_notifications(db, send, *, now, frontend_url, limit=25, notification_key=None):
     pending = db.query(LossRunNotification).filter_by(status="pending")
+    if notification_key is not None:
+        pending = pending.filter_by(key=notification_key)
     pending.filter(LossRunNotification.created_at <= now - MAX_AGE).update(
         {"status": "expired"}, synchronize_session=False,
     )
@@ -152,7 +156,7 @@ def deliver_notifications(db, send, *, now, frontend_url, limit=25):
         db.commit()
 
 
-def run():
+def run(notification_key=None):
     from app.database import SessionLocal
 
     if os.getenv("LOSS_RUN_EMAIL_ENABLED", "").lower() != "true":
@@ -162,10 +166,6 @@ def run():
     if not api_key.strip() or not sender.strip():
         raise ValueError("A Resend API key and verified sender are required.")
     frontend_url = os.getenv("FRONTEND_URL", "https://lossq.com").rstrip("/")
-    digest_zone = ZoneInfo(os.getenv("LOSS_RUN_DIGEST_TIMEZONE", "America/New_York"))
-    digest_hour = int(os.getenv("LOSS_RUN_DIGEST_HOUR", "8"))
-    if not 0 <= digest_hour <= 23:
-        raise ValueError("LOSS_RUN_DIGEST_HOUR must be between 0 and 23.")
     now = datetime.now(timezone.utc)
     with SessionLocal() as db, httpx.Client(timeout=15) as client:
         def send(recipient, subject, message, key):
@@ -177,8 +177,22 @@ def run():
             response.raise_for_status()
             return response.json()["id"]
 
-        enqueue_daily_digests(db, now, now.astimezone(digest_zone), digest_hour)
-        deliver_notifications(db, send, now=now, frontend_url=frontend_url)
+        if notification_key is None:
+            digest_zone = ZoneInfo(os.getenv("LOSS_RUN_DIGEST_TIMEZONE", "America/New_York"))
+            digest_hour = int(os.getenv("LOSS_RUN_DIGEST_HOUR", "8"))
+            if not 0 <= digest_hour <= 23:
+                raise ValueError("LOSS_RUN_DIGEST_HOUR must be between 0 and 23.")
+            enqueue_daily_digests(db, now, now.astimezone(digest_zone), digest_hour)
+        deliver_notifications(
+            db, send, now=now, frontend_url=frontend_url, notification_key=notification_key,
+        )
+
+
+def deliver_request_alert(notification_key):
+    try:
+        run(notification_key)
+    except Exception:
+        logger.exception("Instant loss-run alert failed: key=%s", notification_key)
 
 
 if __name__ == "__main__":
