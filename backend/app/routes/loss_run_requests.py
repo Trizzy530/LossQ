@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+from urllib.parse import quote
+from uuid import UUID
+
+import httpx
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response
+
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models.loss_run_request import LossRunRequest, LossRunRequestEvent
+from app.models.loss_run_request import LossRunEmailAttachment, LossRunEmailReceipt, LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
+from app.services.loss_run_email_intake import fetch_pdfs, reply_address, request_for_recipients, signature_valid
 from app.services.loss_run_notifications import deliver_request_alert, enqueue_request_alert
 from app.services.loss_run_requests import REQUEST_STATUSES, attention_reason, validate_transition
 
@@ -132,6 +143,18 @@ def list_requests(
     rows = query.order_by(LossRunRequest.updated_at.desc(), LossRunRequest.id.desc()).all()
     now = datetime.now(timezone.utc)
     items = [_serialize(row, now=now) for row in rows]
+    by_id = {item["id"]: item for item in items}
+    for item in items:
+        item["reply_email"] = reply_address(item["id"])
+        item["attachments"] = []
+    if by_id:
+        attachments = db.query(
+            LossRunEmailAttachment.id, LossRunEmailAttachment.request_id, LossRunEmailAttachment.filename,
+        ).filter(LossRunEmailAttachment.request_id.in_(by_id)).order_by(LossRunEmailAttachment.id).all()
+        for attachment in attachments:
+            by_id[attachment.request_id]["attachments"].append(
+                {"id": attachment.id, "filename": attachment.filename},
+            )
     attention_items = [item for item in items if item["needs_attention"]]
     return {
         "items": attention_items if attention_only else items,
@@ -274,3 +297,97 @@ def request_events(
         "created_by_user_id": row.created_by_user_id,
         "created_at": row.created_at,
     } for row in rows]}
+
+
+@router.get("/{request_id}/attachments/{attachment_id}")
+def open_attachment(
+    request_id: int, attachment_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_permission("read")),
+):
+    _get_request(db, current_user["organization_id"], request_id)
+    attachment = db.query(LossRunEmailAttachment).filter_by(id=attachment_id, request_id=request_id).first()
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    return Response(
+        content=attachment.content, media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(attachment.filename, safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _attach_received_email(request_id, email_id):
+    with SessionLocal() as db:
+        if not db.query(LossRunRequest.id).filter_by(id=request_id).first() or db.get(LossRunEmailReceipt, email_id):
+            return None
+    try:
+        pdfs = fetch_pdfs(email_id)
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=502, detail="Unable to retrieve email attachments.") from exc
+
+    with SessionLocal() as db:
+        row = db.query(LossRunRequest).filter_by(id=request_id).with_for_update().first()
+        if row is None or row.status == "cancelled" or db.get(LossRunEmailReceipt, email_id):
+            return None
+        db.add(LossRunEmailReceipt(email_id=email_id, request_id=request_id))
+        existing = {
+            digest for (digest,) in db.query(LossRunEmailAttachment.sha256).filter_by(request_id=request_id)
+        }
+        added = 0
+        for filename, contents in pdfs:
+            digest = hashlib.sha256(contents).hexdigest()
+            if digest in existing:
+                continue
+            existing.add(digest)
+            db.add(LossRunEmailAttachment(
+                request_id=request_id, filename=filename, sha256=digest, content=contents,
+            ))
+            added += 1
+        alert_key = None
+        if added and row.status in {"requested", "follow_up_due"}:
+            previous = row.status
+            row.status = "received"
+            row.received_at = datetime.now(timezone.utc)
+            event = _add_event(
+                db, row=row, user_id=None, event_type="status_changed",
+                from_status=previous, to_status="received", note="PDF received by email.",
+            )
+            alert_key = enqueue_request_alert(db, row, event, previous)
+        elif added or not pdfs:
+            _add_event(
+                db, row=row, user_id=None, event_type="email_received",
+                note="PDF attached by email." if added else "Email reply arrived without a supported PDF.",
+            )
+        db.commit()
+        return alert_key
+
+
+@router.post("/inbound/resend")
+async def receive_resend_email(request: Request, background_tasks: BackgroundTasks):
+    secret = os.getenv("LOSS_RUN_INBOUND_WEBHOOK_SECRET")
+    if not secret or not os.getenv("LOSS_RUN_INBOUND_API_KEY"):
+        raise HTTPException(status_code=503, detail="Email intake is unavailable.")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 256 * 1024:
+            raise HTTPException(status_code=413, detail="Webhook payload too large.")
+    if not signature_valid(body, request.headers, secret):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+    try:
+        event = json.loads(body)
+        if event["type"] != "email.received":
+            return {"accepted": True}
+        data = event["data"]
+        request_id = request_for_recipients(data["to"] + (data.get("cc") or []))
+        email_id = str(UUID(data["email_id"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid email event.") from exc
+    if request_id is not None:
+        alert_key = await run_in_threadpool(_attach_received_email, request_id, email_id)
+        if alert_key:
+            background_tasks.add_task(deliver_request_alert, alert_key)
+    return {"accepted": True}
