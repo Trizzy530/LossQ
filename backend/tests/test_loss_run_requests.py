@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("SECRET_KEY", "test-only-lossq-secret")
@@ -153,6 +153,36 @@ class LossRunRequestRouteTests(unittest.TestCase):
             self.assertNotIn("carrier@example.com", body)
         self.assertIn(f"#request-{received_id}", alert[2])
         self.assertIn("?attention=1", digest[2])
+
+    def test_instant_alert_delivers_only_the_committed_request_event(self):
+        self.client.post("/loss-run-requests", json={
+            "insured_name": "Waiting insured", "carrier_name": "Test Mutual",
+            "status": "authorization_needed",
+        })
+        request_id = self.client.post("/loss-run-requests", json={
+            "insured_name": "Received insured", "carrier_name": "Test Mutual",
+            "authorization_received": True, "status": "requested",
+        }).json()["id"]
+        send = Mock(return_value="provider-message-id")
+
+        def deliver(key):
+            with self.Session() as db:
+                deliver_notifications(
+                    db, send, now=datetime.now(timezone.utc),
+                    frontend_url="https://lossq.com", notification_key=key,
+                )
+
+        with patch.object(loss_run_requests, "deliver_request_alert", side_effect=deliver):
+            response = self.client.patch(f"/loss-run-requests/{request_id}", json={"status": "received"})
+            self.assertEqual(response.status_code, 200)
+            self.client.patch(f"/loss-run-requests/{request_id}", json={"notes": "Reviewed"})
+
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], "LossQ report ready for review")
+        self.assertIn(f"#request-{request_id}", send.call_args.args[2])
+        with self.Session() as db:
+            pending = db.query(LossRunNotification).filter_by(status="pending").one()
+            self.assertEqual(pending.reason, "authorization_needed")
 
     def test_finished_request_suppresses_queued_alert(self):
         request_id = self.client.post("/loss-run-requests", json={
