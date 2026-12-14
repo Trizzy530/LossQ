@@ -15,10 +15,12 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models.loss_run_request import LossRunEmailAttachment, LossRunEmailReceipt, LossRunRequest, LossRunRequestEvent
+from app.models.loss_run_request import LossRunAlertRead, LossRunEmailAttachment, LossRunEmailReceipt, LossRunRequest, LossRunRequestEvent
 from app.role_utils import require_permission
 from app.services.audit import record_audit_event
 from app.services.loss_run_email_intake import fetch_pdfs, reply_address, request_for_recipients, signature_valid
@@ -356,9 +358,9 @@ def _attach_received_email(request_id, email_id):
                 from_status=previous, to_status="received", note="PDF received by email.",
             )
             alert_key = enqueue_request_alert(db, row, event, previous)
-        elif added or not pdfs:
+        if added or not pdfs:
             _add_event(
-                db, row=row, user_id=None, event_type="email_received",
+                db, row=row, user_id=None, event_type="pdf_received" if added else "email_received",
                 note="PDF attached by email." if added else "Email reply arrived without a supported PDF.",
             )
         db.commit()
@@ -391,3 +393,56 @@ async def receive_resend_email(request: Request, background_tasks: BackgroundTas
         if alert_key:
             background_tasks.add_task(deliver_request_alert, alert_key)
     return {"accepted": True}
+
+
+@router.get("/alerts")
+def list_alerts(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_permission("read")),
+):
+    user_id = current_user["user_id"]
+    query = db.query(
+        LossRunRequestEvent.id, LossRunRequestEvent.request_id, LossRunRequestEvent.created_at,
+        LossRunRequest.insured_name, LossRunAlertRead.event_id.label("read_event_id"),
+    ).join(LossRunRequest, and_(
+        LossRunRequest.id == LossRunRequestEvent.request_id,
+        LossRunRequest.organization_id == LossRunRequestEvent.organization_id,
+    )).outerjoin(LossRunAlertRead, and_(
+        LossRunAlertRead.event_id == LossRunRequestEvent.id,
+        LossRunAlertRead.user_id == user_id,
+    )).filter(
+        LossRunRequestEvent.organization_id == current_user["organization_id"],
+        LossRunRequestEvent.event_type == "pdf_received",
+    )
+    rows = query.order_by(LossRunRequestEvent.id.desc()).limit(50).all()
+    return {
+        "unread": query.filter(LossRunAlertRead.event_id.is_(None)).count(),
+        "items": [
+            {"id": row.id, "request_id": row.request_id, "insured_name": row.insured_name,
+             "created_at": row.created_at, "read": row.read_event_id is not None}
+            for row in rows
+        ],
+    }
+
+
+@router.put("/alerts/{event_id}/read")
+def mark_alert_read(
+    event_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_permission("read")),
+):
+    event = db.query(LossRunRequestEvent.id).filter_by(
+        id=event_id, organization_id=current_user["organization_id"], event_type="pdf_received",
+    ).first()
+    if event is None:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    key = (current_user["user_id"], event_id)
+    if db.get(LossRunAlertRead, key) is None:
+        db.add(LossRunAlertRead(user_id=key[0], event_id=key[1]))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if db.get(LossRunAlertRead, key) is None:
+                raise
+    return {"read": True}

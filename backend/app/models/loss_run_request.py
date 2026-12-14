@@ -78,3 +78,10 @@ class LossRunEmailAttachment(Base):
     filename = Column(String(200), nullable=False)
     sha256 = Column(String(64), nullable=False)
     content = Column(LargeBinary, nullable=False)
+
+
+class LossRunAlertRead(Base):
+    __tablename__ = "loss_run_alert_reads"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    event_id = Column(Integer, ForeignKey("loss_run_request_events.id"), primary_key=True)
