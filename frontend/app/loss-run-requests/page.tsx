@@ -19,6 +19,8 @@ type RequestItem = {
   needs_attention: boolean;
   attention_reason?: string | null;
   updated_at: string;
+  reply_email?: string | null;
+  attachments?: { id: number; filename: string }[];
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -261,6 +263,34 @@ function Field({ label, value, onChange, required = false, type = "text" }: { la
 }
 
 function RequestCard({ item, onMove }: { item: RequestItem; onMove: (item: RequestItem, status: string) => void }) {
+  const [preview, setPreview] = useState<{ url: string; filename: string } | null>(null);
+  const [attachmentMessage, setAttachmentMessage] = useState("");
+  const [opening, setOpening] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (preview) URL.revokeObjectURL(preview.url);
+    };
+  }, [preview]);
+
+  async function previewAttachment(attachment: { id: number; filename: string }) {
+    setAttachmentMessage("");
+    setOpening(true);
+    try {
+      const token = authToken();
+      if (!token) throw new Error("Sign in again to open this PDF.");
+      const response = await fetch(`${API}/loss-run-requests/${item.id}/attachments/${attachment.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("LossQ couldn’t open this PDF.");
+      setPreview({ url: URL.createObjectURL(await response.blob()), filename: attachment.filename });
+    } catch (error) {
+      setAttachmentMessage(error instanceof Error ? error.message : "Unable to open PDF.");
+    } finally {
+      setOpening(false);
+    }
+  }
+
   const action = ATTENTION_ACTIONS[item.attention_reason || ""];
   return <article id={`request-${item.id}`} className={`scroll-mt-6 rounded-3xl border p-5 ${item.needs_attention ? "border-amber-400/40 bg-amber-500/5" : "border-white/10 bg-slate-900/70"}`}>
     <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -278,6 +308,34 @@ function RequestCard({ item, onMove }: { item: RequestItem; onMove: (item: Reque
         </select>
       </div>
     </div>
+    {item.reply_email && <div className="mt-4 text-sm">
+      <p className="font-semibold text-slate-200">Request reply address</p>
+      <p className="mt-1 break-all text-cyan-200">{item.reply_email}</p>
+      <p className="mt-1 text-slate-400">Ask the carrier to reply to this address, or forward their email here.</p>
+      <button type="button" className="mt-2 text-cyan-300 underline" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(item.reply_email!);
+          setAttachmentMessage("Reply address copied.");
+        } catch {
+          setAttachmentMessage("Select and copy the reply address above.");
+        }
+      }}>Copy reply address</button>
+    </div>}
+    {!!item.attachments?.length && <div className="mt-4">
+      <h4 className="text-sm font-semibold text-slate-200">PDFs received by email</h4>
+      <ul className="mt-2 space-y-2">
+        {item.attachments.map((attachment) => <li key={attachment.id}>
+          <button type="button" disabled={opening} className="break-all text-left text-sm text-cyan-300 underline" onClick={() => previewAttachment(attachment)}>{attachment.filename}</button>
+        </li>)}
+      </ul>
+    </div>}
+    {attachmentMessage && <p role="status" className="mt-2 text-sm text-slate-300">{attachmentMessage}</p>}
+    {preview && <section className="mt-4">
+      <div className="mb-2 flex flex-wrap items-center gap-4">
+        <a href={preview.url} target="_blank" rel="noopener noreferrer" className="text-sm text-cyan-300 underline">View {preview.filename}</a>
+        <a href={preview.url} download={preview.filename} className="text-sm text-cyan-300 underline">Download PDF</a>
+      </div>
+    </section>}
     {item.notes && <p className="mt-4 rounded-xl bg-slate-950/70 p-3 text-sm text-slate-300">{item.notes}</p>}
   </article>;
 }

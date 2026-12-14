@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import os
+import time
 import unittest
 from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
@@ -15,7 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.auth_utils import get_current_user
 from app.database import Base
-from app.models.loss_run_request import LossRunNotification, LossRunRequest, LossRunRequestEvent
+from app.models.loss_run_request import LossRunAlertRead, LossRunEmailAttachment, LossRunEmailReceipt, LossRunNotification, LossRunRequest, LossRunRequestEvent
 from app.models.organization import Organization
 from app.models.user import User
 from app.routes import loss_run_requests
@@ -73,6 +78,9 @@ class LossRunRequestRouteTests(unittest.TestCase):
 
     def setUp(self):
         db = self.Session()
+        db.query(LossRunAlertRead).delete()
+        db.query(LossRunEmailAttachment).delete()
+        db.query(LossRunEmailReceipt).delete()
         db.query(LossRunNotification).delete()
         db.query(LossRunRequestEvent).filter(LossRunRequestEvent.organization_id == 1).delete()
         db.query(LossRunRequest).filter(LossRunRequest.organization_id == 1).delete()
@@ -183,6 +191,60 @@ class LossRunRequestRouteTests(unittest.TestCase):
         with self.Session() as db:
             pending = db.query(LossRunNotification).filter_by(status="pending").one()
             self.assertEqual(pending.reason, "authorization_needed")
+
+    def test_signed_carrier_reply_attaches_pdf_to_the_exact_request_once(self):
+        from app.services.loss_run_email_intake import reply_address
+
+        created = self.client.post("/loss-run-requests", json={
+            "insured_name": "Synthetic fleet", "carrier_name": "Test Carrier",
+            "authorization_received": True, "status": "requested",
+        })
+        request_id = created.json()["id"]
+        key = b"test-signing-key"
+        settings = {
+            "LOSS_RUN_INBOUND_DOMAIN": "receive.example.com",
+            "LOSS_RUN_REPLY_SECRET": "test-request-address-key",
+            "LOSS_RUN_INBOUND_WEBHOOK_SECRET": "whsec_" + base64.b64encode(key).decode(),
+            "LOSS_RUN_INBOUND_API_KEY": "test",
+        }
+        with patch.dict(os.environ, settings), patch.object(loss_run_requests, "SessionLocal", self.Session), \
+                patch.object(loss_run_requests, "fetch_pdfs", return_value=[("loss.pdf", b"%PDF-test")]) as fetch, \
+                patch.object(loss_run_requests, "deliver_request_alert") as send:
+            body = json.dumps({"type": "email.received", "data": {
+                "email_id": "fa7bd651-8123-43b4-8e3b-0f6796593433", "to": [reply_address(request_id)],
+            }}).encode()
+            url = "/loss-run-requests/inbound/resend"
+            self.assertEqual(self.client.post(url, content=body).status_code, 401)
+            timestamp = str(int(time.time()))
+            digest = hmac.new(key, f"test-event.{timestamp}.".encode() + body, hashlib.sha256).digest()
+            headers = {
+                "svix-id": "test-event", "svix-timestamp": timestamp,
+                "svix-signature": "v1," + base64.b64encode(digest).decode(),
+            }
+            for _ in range(2):
+                self.assertEqual(self.client.post(url, content=body, headers=headers).status_code, 200)
+            fetch.assert_called_once()
+            send.assert_called_once()
+            with self.Session() as db:
+                self.assertEqual(db.get(LossRunRequest, request_id).status, "received")
+                attachment = db.query(LossRunEmailAttachment).filter_by(request_id=request_id).one()
+                attachment_id = attachment.id
+            inbox = self.client.get("/loss-run-requests/alerts").json()
+            self.assertEqual(inbox["unread"], 1)
+            alert = inbox["items"][0]
+            self.assertEqual(alert["request_id"], request_id)
+            read_url = f'/loss-run-requests/alerts/{alert["id"]}/read'
+            with patch.dict(self.identity, {"organization_id": 2, "user_id": 20}):
+                self.assertEqual(self.client.get("/loss-run-requests/alerts").json()["unread"], 0)
+                self.assertEqual(self.client.put(read_url).status_code, 404)
+            for _ in range(2):
+                self.assertEqual(self.client.put(read_url).status_code, 200)
+            self.assertEqual(self.client.get("/loss-run-requests/alerts").json()["unread"], 0)
+
+            file_url = f"/loss-run-requests/{request_id}/attachments/{attachment_id}"
+            self.assertEqual(self.client.get(file_url).content, b"%PDF-test")
+            with patch.dict(self.identity, {"organization_id": 2}):
+                self.assertEqual(self.client.get(file_url).status_code, 404)
 
     def test_finished_request_suppresses_queued_alert(self):
         request_id = self.client.post("/loss-run-requests", json={

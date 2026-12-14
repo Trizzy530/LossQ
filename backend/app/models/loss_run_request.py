@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 
 from app.database import Base
 
@@ -60,3 +60,28 @@ class LossRunNotification(Base):
     status = Column(String, default="pending", nullable=False)
     recipient = Column(String, nullable=True)
     provider_id = Column(String, nullable=True)
+
+
+class LossRunEmailReceipt(Base):
+    __tablename__ = "loss_run_email_receipts"
+
+    email_id = Column(String(64), primary_key=True)
+    request_id = Column(Integer, ForeignKey("loss_run_requests.id"), nullable=False, index=True)
+
+
+class LossRunEmailAttachment(Base):
+    __tablename__ = "loss_run_email_attachments"
+    __table_args__ = (UniqueConstraint("request_id", "sha256"),)
+
+    id = Column(Integer, primary_key=True)
+    request_id = Column(Integer, ForeignKey("loss_run_requests.id"), nullable=False, index=True)
+    filename = Column(String(200), nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    content = Column(LargeBinary, nullable=False)
+
+
+class LossRunAlertRead(Base):
+    __tablename__ = "loss_run_alert_reads"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    event_id = Column(Integer, ForeignKey("loss_run_request_events.id"), primary_key=True)
