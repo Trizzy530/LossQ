@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 
 const API =
@@ -109,6 +110,16 @@ async function downloadPdf() {
             Back to Dashboard
           </a>
         </div>
+
+        <Link
+          href="/loss-run-requests"
+          className="mb-8 block rounded-2xl border border-cyan-400/30 bg-cyan-400/10 p-6 hover:bg-cyan-400/20 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300"
+        >
+          <h2 className="text-2xl font-semibold text-cyan-100">Loss Run Request Pipeline</h2>
+          <p className="mt-2 text-slate-300">
+            Start a loss-run request, track its status, and see which follow-ups are due.
+          </p>
+        </Link>
 
         <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 mb-8">
           <h2 className="text-3xl font-semibold mb-5">Generate Carrier Packet</h2>
