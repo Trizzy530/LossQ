@@ -12804,6 +12804,8 @@ const modelChartNarrative =
         <MetricCard title="Submission Quality" value={effectiveSubmissionReadiness?.submission_quality || "-"} />
        </div>
 
+       <RenewalFollowUps items={effectiveSubmissionReadiness?.missing_items} />
+
        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <ListCard
          title="Missing Items"
@@ -14202,6 +14204,49 @@ function TextCard({ title, text }: { title: string; text: string }) {
    <h3 className="font-bold text-lg mb-3">{title}</h3>
    <p className="text-slate-300 leading-7">{text}</p>
   </div>
+ );
+}
+
+function renewalFollowUp(item: string): { ask: string; contact: string } {
+ const checks = [
+  [/valuation|evaluation|currently valued|loss.run date/i, "Carrier", "Can you send the latest loss run with the valuation date shown?"],
+  [/writing carrier|policy schedule|policy.*(?:effective|expiration|number)/i, "Account team", "Can you confirm the writing carrier and send the policy schedule with the applicable policy numbers and dates?"],
+  [/exposure|payroll|revenue|vehicle count|employee count/i, "Broker or insured", "Can you confirm the current figures for the applicable missing exposures and the period they cover?"],
+  [/litigat|legal posture|counsel/i, "Carrier or adjuster", "Can you confirm the current litigation status and the next milestone?"],
+  [/open claim|reserve support/i, "Carrier or adjuster", "Can you share the current claim status, what is driving the reserve, and the next review date?"],
+  [/large.loss|high.reserve|severe/i, "Broker and adjuster", "What drove the loss, and what corrective steps have been taken?"],
+  [/description|narrative|loss.control/i, "Account team", "Can you add a short explanation supported by the account or claim notes?"],
+ ] as const;
+ const match = checks.find(([pattern]) => pattern.test(item));
+ return match
+  ? { contact: match[1], ask: match[2] }
+  : { contact: "Account team", ask: "Who can confirm this item, and what document or note would resolve it?" };
+}
+
+function RenewalFollowUps({ items }: { items: unknown }) {
+ if (!Array.isArray(items)) return null;
+ const gaps = [...new Set(items.flatMap((item: unknown) =>
+  typeof item === "string" && item.trim() && !/^no material missing items identified\.?$/i.test(item.trim())
+   ? [item.trim()]
+   : [],
+ ))];
+ if (!gaps.length) return null;
+
+ return (
+  <section aria-label="Renewal follow-ups" className="mb-6 rounded-3xl border border-white/10 bg-white/[0.05] p-5">
+   <h3 className="mb-4 text-lg font-bold">What’s missing and what to ask next</h3>
+   <ul className="divide-y divide-white/10">
+    {gaps.map((gap) => {
+     const { ask, contact } = renewalFollowUp(gap);
+     return (
+      <li key={gap} className="py-3">
+       <p className="font-semibold">{gap}</p>
+       <p className="mt-1 text-sm text-slate-300">{contact} · {ask}</p>
+      </li>
+     );
+    })}
+   </ul>
+  </section>
  );
 }
 
